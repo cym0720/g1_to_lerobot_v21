@@ -1,0 +1,43 @@
+{
+  "contract_id": "g1-wrist-lr-qpos20-rail-v1",
+  "robot": "g1",
+  "control_mode": "qpos",
+  "source_schema": "config/schemas/618_lerobot_schema.json",
+  "camera_order": [
+    "observation.images.cam_high",
+    "observation.images.cam_left_wrist",
+    "observation.images.cam_right_wrist"
+  ],
+  "reference_clock": "camera/head_color/head_color.txt",
+  "required_features": {
+    "observation.state": {
+      "dtype": "float32",
+      "shape": [20],
+      "names": [
+        "left_arm_joint1", "left_arm_joint2", "left_arm_joint3", "left_arm_joint4", "left_arm_joint5", "left_arm_joint6", "left_arm_joint7",
+        "right_arm_joint1", "right_arm_joint2", "right_arm_joint3", "right_arm_joint4", "right_arm_joint5", "right_arm_joint6", "right_arm_joint7",
+        "left_gripper", "right_gripper", "head_yaw", "head_pitch", "waist_pitch", "lift"
+      ]
+    },
+    "action": {
+      "dtype": "float32",
+      "shape": [20],
+      "same_order_as": "observation.state"
+    },
+    "observation.images.cam_high": {"dtype": "video", "shape": [800, 1280, 3]},
+    "observation.images.cam_left_wrist": {"dtype": "video", "shape": [480, 848, 3]},
+    "observation.images.cam_right_wrist": {"dtype": "video", "shape": [480, 848, 3]},
+    "timestamp": {"dtype": "float32", "shape": [1]}
+  },
+  "gripper": {
+    "range": [0.0, 1.0],
+    "semantic": "closed_fraction",
+    "open": 0.0,
+    "closed": 1.0
+  },
+  "writer_rules": [
+    "Map named G1 fields to the declared Rail order independently for state and action.",
+    "Rail order: left arm joints 1-7, right arm joints 1-7, left gripper, right gripper, head yaw, head pitch, waist pitch, lift.",
+    "Preserve source video dimensions in converted output; letterbox all three cameras at the cleaned-stage boundary."
+  ]
+}

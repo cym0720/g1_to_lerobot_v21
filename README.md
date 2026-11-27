@@ -61,7 +61,7 @@ Git 历史和 WSL 的 CUDA 环境；初始化模板和迁移脚本分别位于
 # 从仓库根目录运行；默认使用 8 个 worker
 powershell -ExecutionPolicy Bypass -File src/clean_tools/run_618_pipeline.ps1 `
   -InputRoot dataset/raw/g1/618data `
-  -Contract config/contracts/eva_replay_g1_qpos20_v1.json `
+  -Contract config/contracts/g1_wrist_lr_qpos20_rail_v1.json `
   -CameraStandard wrist_lr `
   -DatasetName 618data `
   -OutputRoot output/current `
@@ -69,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File src/clean_tools/run_618_pipeline.ps1 `
 ```
 
 转换基线默认写入 `dataset/converted/<contract_id>/<camera-standard>/<dataset-name>/`，本例为
-`dataset/converted/eva-replay-g1-qpos20-v1/wrist_lr/618data/`。自定义 `ConvertedRoot` 时也必须保留这两层分类。
+`dataset/converted/g1-wrist-lr-qpos20-rail-v1/wrist_lr/618data/`。自定义 `ConvertedRoot` 时也必须保留这两层分类。
 
 该脚本把中间数据和报告写到 `output/current/<contract_id>/<camera-standard>/`，不会自动完成 cleaned-stage letterbox 或跨批次合并。只有完成标准对应的图像预处理、完整读回验证和所需 ACT 门禁后，才将结果写入新的 `output/cleaned/<data-standard>/<camera-standard>/<batch>/`。
 
@@ -77,7 +77,7 @@ G1 缺失 `action.head_position` 或 `action.waist_position` 时，按已确认�
 
 主流程顺序如下：
 
-1. `tools/conversion/00_convert_618_to_lerobot.py`：写入 `observations.state.qpos` 和 `action.qpos`，各为 float32[20]；默认读取 `config/sources/g1.json` 中已审计的录制器夹爪语义，只有切换录制器时才通过 CLI 显式覆盖。转换 schema 和默认 task map 分别位于 `config/schemas/` 与 `config/task_maps/`。
+1. `tools/conversion/00_convert_618_to_lerobot.py`：写入 `observations.state.qpos` 和 `action.qpos`，各为 float32[20]；腕部默认 contract 固定为 Rail 顺序（左臂 7、右臂 7、左右夹爪、head、waist、lift），并读取 `config/sources/g1.json` 中审计过的夹爪语义。转换 schema 和默认 task map 分别位于 `config/schemas/` 与 `config/task_maps/`。
 2. 可选 `02_trim_arm_static_frames.py`：使用 qpos 中 14 个手臂关节裁剪首尾静止帧。
 3. 可选 `03_smooth_startup_actions.py`：只平滑 `action.qpos`；默认关闭。
 4. `05_recompute_metadata_stats.py`、完整读取验证和 ACT loss smoke：是每次物化数据后的必经门禁。

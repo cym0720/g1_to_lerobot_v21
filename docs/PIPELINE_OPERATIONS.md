@@ -21,13 +21,13 @@ Python requirements 替代。
 
 普通数据不需要乒乓球检测。转换输入位于 `dataset/raw/`（具体批次布局见
 [本机数据目录约定](DATA_LAYOUT.md)）。脚本当前生成的是 `output/current/<contract_id>/<camera-standard>/` 中间工作区；这不等同于正式
-`output/cleaned/` 数据集。其顺序固定为：原始 HDF5 预检 -> EVA qpos20 转换 -> 可选
+`output/cleaned/` 数据集。其顺序固定为：原始 HDF5 预检 -> contract qpos20 转换 -> 可选
 静止帧裁剪 -> 可选起始 action 平滑 -> 统计重算 -> LeRobot 完整读取验证 -> ACT loss smoke。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File src/clean_tools/run_618_pipeline.ps1 `
   -InputRoot dataset/raw/<source> `
-  -Contract config/contracts/eva_replay_g1_qpos20_v1.json `
+  -Contract config/contracts/g1_wrist_lr_qpos20_rail_v1.json `
   -CameraStandard wrist_lr `
   -DatasetName <batch> `
   -OutputRoot output/current `
@@ -58,8 +58,7 @@ powershell -ExecutionPolicy Bypass -File src/clean_tools/run_618_pipeline.ps1 `
 
 ## 数据契约与夹爪语义
 
-输出契约是 `config/contracts/eva_replay_g1_qpos20_v1.json`：state/action 都是 float32[20]。
-原始 G1 的夹爪编码由 `config/sources/g1.json` 声明：`0` 为开、`120` 为闭；转换时会明确写入
+腕部默认契约是 `config/contracts/g1_wrist_lr_qpos20_rail_v1.json`：state/action 都是 float32[20]，顺序为左臂 7、右臂 7、左右夹爪、head yaw/pitch、waist pitch、lift。转换器按关节名写入目标 Rail 顺序。原始 G1 的夹爪编码由 `config/sources/g1.json` 声明：`0` 为开、`120` 为闭；转换时会明确写入
 provenance。缺失 head/waist action 只能显式传入 `-AllowStateActionFallback` 后回退同帧 state。
 
 ## 完成门禁

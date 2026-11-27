@@ -1,6 +1,6 @@
 param(
     [string]$InputRoot = "dataset/raw/g1/618data",
-    [string]$Contract = "config/contracts/eva_replay_g1_qpos20_v1.json",
+    [string]$Contract = "config/contracts/g1_wrist_lr_qpos20_rail_v1.json",
     [ValidateSet("wrist_lr")]
     [string]$CameraStandard = "wrist_lr",
     [ValidatePattern("^[A-Za-z0-9][A-Za-z0-9._-]*$")]
