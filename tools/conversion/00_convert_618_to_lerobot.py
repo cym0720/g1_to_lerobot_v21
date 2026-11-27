@@ -32,7 +32,7 @@ from packages.execution import (
 )
 from packages.contracts import load_qpos_contract
 from packages.camera_geometry import validate_no_crop_camera_schema
-from packages.eva_qpos import assemble_g1_qpos
+from packages.eva_qpos import ASSEMBLY_QPOS_NAMES, assemble_g1_qpos
 from packages.body_order import detect_body_order
 from packages.raw_preflight import (
 
@@ -366,7 +366,7 @@ def rgb_range_stats(count: int) -> dict:
 
 
 def prepare_episode(
-    args: tuple[Path, int, int, Path, dict, dict, dict, str, str, bool, tuple[str, ...], object],
+    args: tuple[Path, int, int, Path, dict, dict, dict, str, str, bool, tuple[str, ...], str, str, object],
 ) -> dict:
     """准备一个 episode 的数值 Parquet 和视频特征元数据。"""
     (
@@ -381,6 +381,8 @@ def prepare_episode(
         action_gripper_convention,
         allow_state_action_fallback,
         qpos_names,
+        qpos_key,
+        action_key,
         _lane_payload,
     ) = args
     # 头部相机时间轴作为本 episode 的统一目标时钟。
@@ -409,7 +411,11 @@ def prepare_episode(
             action_gripper_convention=action_gripper_convention,
             allow_state_action_fallback=allow_state_action_fallback,
         )
-        state, action = assembly.state, assembly.action
+        if len(qpos_names) != len(ASSEMBLY_QPOS_NAMES) or set(qpos_names) != set(ASSEMBLY_QPOS_NAMES):
+            raise ValueError(f"contract qpos names do not match named G1 source fields: {qpos_names}")
+        qpos_permutation = [ASSEMBLY_QPOS_NAMES.index(name) for name in qpos_names]
+        state = assembly.state[:, qpos_permutation].copy()
+        action = assembly.action[:, qpos_permutation].copy()
         # EVA-CLIENT 契约正典：18/19 = [waist_pitch, lift]。
         # 原始录制流的腰部顺序随批次不同（1008 = lift-first，1015/1019 = waist-first），
         # 因此做“实测原始顺序 -> 契约顺序”的映射，而不是无条件/按契约名换位。
@@ -428,17 +434,17 @@ def prepare_episode(
             body_order_note = f"kept raw {raw_order or 'ambiguous'} (contract {want})"
         body_order_meta = {"contract_body_order": list(contract_tail), "raw_body_order_detected": raw_order, "action": body_order_note}
         _DETECTED_BODY_ORDERS.append(raw_order)
-        numeric["observations.state.qpos"] = state
-        numeric["action.qpos"] = action
-        columns["observations.state.qpos"] = float_column(state, [20])
-        columns["action.qpos"] = float_column(action, [20])
+        numeric[qpos_key] = state
+        numeric[action_key] = action
+        columns[qpos_key] = float_column(state, [20])
+        columns[action_key] = float_column(action, [20])
         features = {
-            "observations.state.qpos": {
+            qpos_key: {
                 "dtype": "float32",
                 "shape": [20],
                 "names": list(qpos_names),
             },
-            "action.qpos": {"dtype": "float32", "shape": [20], "names": list(qpos_names)},
+            action_key: {"dtype": "float32", "shape": [20], "names": list(qpos_names)},
         }
     numeric.update(
         {
@@ -505,7 +511,7 @@ def main() -> None:
     p.add_argument("--task-map", type=Path, default=REPO_ROOT / "config/task_maps/618_default.json")
     p.add_argument("--source", type=Path, default=REPO_ROOT / "config/sources/g1.json")
     p.add_argument(
-        "--contract", type=Path, default=REPO_ROOT / "config/contracts/eva_replay_g1_qpos20_v1.json"
+        "--contract", type=Path, default=REPO_ROOT / "config/contracts/g1_wrist_lr_qpos20_rail_v1.json"
     )
     p.add_argument(
         "--gripper-convention",
@@ -625,6 +631,8 @@ def main() -> None:
                 action_gripper_convention,
                 a.allow_state_action_fallback,
                 contract.qpos_names,
+                contract.qpos_key,
+                contract.action_key,
             )
             for i, (ep, offset) in enumerate(zip(eps, offsets))
         ]
@@ -739,6 +747,13 @@ def main() -> None:
             "features": features,
             "conversion_provenance": {
                 "contract": contract.contract_id,
+                "qpos_mapping": {
+                    "assembly_order": list(ASSEMBLY_QPOS_NAMES),
+                    "output_order": list(contract.qpos_names),
+                    "permutation_from_assembly": [
+                        ASSEMBLY_QPOS_NAMES.index(name) for name in contract.qpos_names
+                    ],
+                },
                 "body_order": {
                     "contract_body_order": list(contract.qpos_names[-2:]),
                     "raw_body_order_detected": sorted({o for o in _DETECTED_BODY_ORDERS if o}),
