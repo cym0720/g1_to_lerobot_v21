@@ -1,0 +1,967 @@
+diff --git a/examples/convert_jax_model_to_pytorch.py b/examples/convert_jax_model_to_pytorch.py
+index a605d0d..4346937 100644
+--- a/examples/convert_jax_model_to_pytorch.py
++++ b/examples/convert_jax_model_to_pytorch.py
+@@ -27,6 +27,7 @@ Example:
+ """
+ 
+ import json
++import dataclasses
+ import os
+ import pathlib
+ import shutil
+@@ -290,7 +291,7 @@ def slice_gemma_state_dict(state_dict, config, *, num_expert, checkpoint_dir, pi
+     llm_mlp_linear = state_dict.pop(f"llm/layers/mlp_{num_expert}/linear{suffix}")
+ 
+     # Check if we have Dense layers (for pi05/adaptive normalization) or scale layers (for regular pi0)
+-    if "pi05" in checkpoint_dir:
++    if pi05:
+         # Pi05 with adaptive normalization
+         llm_input_layernorm_bias = state_dict.pop(f"llm/layers/pre_attention_norm_{num_expert}/Dense_0/bias{suffix}")
+         llm_post_attention_layernorm_bias = state_dict.pop(f"llm/layers/pre_ffw_norm_{num_expert}/Dense_0/bias{suffix}")
+@@ -345,7 +346,7 @@ def slice_gemma_state_dict(state_dict, config, *, num_expert, checkpoint_dir, pi
+             i
+         ].transpose()
+ 
+-        if "pi05" in checkpoint_dir:
++        if pi05:
+             # Pi05 with adaptive normalization - use Dense layer parameters directly
+             state_dict[f"paligemma_with_expert.gemma_expert.model.layers.{i}.input_layernorm.dense.bias"] = (
+                 llm_input_layernorm_bias[i]
+@@ -369,7 +370,7 @@ def slice_gemma_state_dict(state_dict, config, *, num_expert, checkpoint_dir, pi
+             )
+ 
+     # Handle final norm layer
+-    if "pi05" in checkpoint_dir:
++    if pi05:
+         # Pi05 with adaptive normalization - use Dense layer parameters directly
+         final_norm_bias = state_dict.pop(f"llm/final_norm_{num_expert}/Dense_0/bias{suffix}")
+         final_norm_kernel = state_dict.pop(f"llm/final_norm_{num_expert}/Dense_0/kernel{suffix}")
+@@ -420,7 +421,7 @@ def load_jax_model_and_print_keys(checkpoint_dir: str):
+ 
+ 
+ def convert_pi0_checkpoint(
+-    checkpoint_dir: str, precision: str, output_path: str, model_config: openpi.models.pi0_config.Pi0Config
++    checkpoint_dir: str, precision: str, output_path: str, model_config: openpi.models.pi0_config.Pi0Config, *, verify_conversion=False
+ ):
+     """
+     Convert PI0 JAX checkpoint to PyTorch format.
+@@ -511,13 +512,21 @@ def convert_pi0_checkpoint(
+     )
+ 
+     # Instantiate model
++    if verify_conversion:
++        model_config = dataclasses.replace(model_config, dtype="float32", rolling_prefix_steps=0, rtc_training_max_delay=0)
+     pi0_model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_config)
+ 
+     # Combine all parameters (no prefix needed for our model structure)
+     all_params = {**paligemma_params, **gemma_params, **projection_params}
+ 
+     # Load state dict
+-    pi0_model.load_state_dict(all_params, strict=False)
++    audit = None
++    if verify_conversion:
++        from openpi.models_pytorch.pretrained import load_converted
++        audit = load_converted(pi0_model, all_params)
++        print(json.dumps(audit, indent=2))
++    else:
++        pi0_model.load_state_dict(all_params, strict=False)  # historical converter path
+ 
+     if precision == "float32":
+         pi0_model = pi0_model.to(torch.float32)
+@@ -533,7 +542,7 @@ def convert_pi0_checkpoint(
+     safetensors.torch.save_model(pi0_model, os.path.join(output_path, "model.safetensors"))
+ 
+     # Copy assets folder if it exists
+-    assets_source = pathlib.Path(checkpoint_dir).parent / "assets"
++    assets_source = pathlib.Path(checkpoint_dir) / "assets"
+     if assets_source.exists():
+         assets_dest = pathlib.Path(output_path) / "assets"
+         if assets_dest.exists():
+@@ -551,6 +560,9 @@ def convert_pi0_checkpoint(
+     with open(os.path.join(output_path, "config.json"), "w") as f:
+         json.dump(config_dict, f, indent=2)
+ 
++    if audit is not None:
++        with open(os.path.join(output_path, "conversion_audit.json"), "w") as f:
++            json.dump(audit, f, indent=2)
+     print("Model conversion completed successfully!")
+     print(f"Model saved to {output_path}")
+ 
+@@ -562,6 +574,7 @@ def main(
+     precision: Literal["float32", "bfloat16", "float16"] = "bfloat16",
+     *,
+     inspect_only: bool = False,
++    verify_conversion: bool = False,
+ ):
+     """Load JAX model and optionally convert to PyTorch.
+ 
+@@ -580,7 +593,7 @@ def main(
+         if not output_path:
+             print("Error: --output_path is required for conversion. Use --inspect_only to only view keys.")
+             return
+-        convert_pi0_checkpoint(checkpoint_dir, precision, output_path, model_config)
++        convert_pi0_checkpoint(checkpoint_dir, precision, output_path, model_config, verify_conversion=verify_conversion)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/scripts/rolling_eval.py b/scripts/rolling_eval.py
+index 4927053..bd2d557 100644
+--- a/scripts/rolling_eval.py
++++ b/scripts/rolling_eval.py
+@@ -31,11 +31,35 @@ def metrics(pred, target, chunk=10):
+             'boundary_gripper_jump_error_Nm':rms(jump[:,grips]) if len(jump) else None}
+ 
+ 
++def fresh_conditioned(policy, inp, delay, previous, nfe):
++    """Offline same-checkpoint control: no persistent noisy future, no GT prefix."""
++    import torch
++    import jax
++    from openpi.models.model import Observation
++    from openpi.models_pytorch import rolling_rtc as roll
++    if not policy._is_pytorch_model or not 1 <= nfe <= 8:
++        raise ValueError('conditional fresh comparison requires Torch and NFE=1..8')
++    model=policy._model;device=policy._pytorch_device
++    data=policy._input_transform(dict(inp));data['rolling_delay']=np.float32(delay)
++    data=jax.tree.map(lambda x:torch.as_tensor(np.asarray(x).copy(),device=device)[None,...],data)
++    obs=Observation.from_dict(data)
++    with torch.no_grad():
++        noise=model.sample_noise((1,50,32),device)
++        valid=torch.ones(1,50,dtype=torch.bool,device=device)
++        if previous is None:valid[:,:10]=False
++        cache=model.rolling_prefix_cache(obs)
++        clean=roll.fresh(lambda z,t:model.rolling_velocity(obs,z,t,valid,prefix_cache=cache),noise,previous,nfe=nfe)
++        clean[:,:,16:]=0.
++        out=policy._output_transform({'state':data['state'][0].detach().float().cpu().numpy(),'actions':clean[0].float().cpu().numpy()})
++        return out,clean
++
++
+ def main():
+     p=argparse.ArgumentParser(description=__doc__)
+     p.add_argument('--config',required=True);p.add_argument('--checkpoint',required=True)
+     p.add_argument('--episode',required=True,type=Path);p.add_argument('--prompt',required=True)
+-    p.add_argument('--mode',choices=['rolling','fresh'],default='rolling')
++    p.add_argument('--mode',choices=['rolling','fresh','conditional-fresh'],default='rolling')
++    p.add_argument('--fresh-nfe',type=int,choices=[1,2,4,8],default=4)
+     p.add_argument('--delay',type=int,default=0);p.add_argument('--seed',type=int,default=0)
+     p.add_argument('--out',required=True,type=Path);p.add_argument('--max-blocks',type=int)
+     a=p.parse_args()
+@@ -52,27 +76,37 @@ def main():
+         raise ValueError('invalid aligned episode')
+     if any(x.ndim!=4 or x.shape[0]!=len(state) or x.shape[-1]!=3 or x.dtype!=np.uint8 for x in images.values()):raise ValueError('expected aligned RGB uint8 frames')
+     cfg=config.get_config(a.config);rolling=bool(cfg.model.rolling_prefix_steps)
+-    if rolling!=(a.mode=='rolling'):raise ValueError('recipe/mode mismatch')
++    if rolling!=(a.mode!='fresh'):raise ValueError('recipe/mode mismatch')
+     policy=create_trained_policy(cfg,a.checkpoint)
+     # Policy owns this RNG; fixed seed only for reproducible offline replay.
+-    policy._rng=jax.random.key(a.seed)
++    if policy._is_pytorch_model:
++        import torch
++        torch.manual_seed(a.seed)
++    else:
++        policy._rng=jax.random.key(a.seed)
+     if rolling and not np.isclose(policy.metadata['rolling_rtc']['policy_hz'],hz,rtol=0,atol=1e-6):raise ValueError('episode FPS mismatch')
+-    e=uuid.uuid4().hex;pred=[];lat=[]
++    e=uuid.uuid4().hex;pred=[];lat=[];previous=None;nfes=[]
+     blocks=min(len(state)//10,a.max_blocks or len(state)//10)
+     for b in range(blocks):
+         k=b*10;d=0 if b==0 else a.delay;o=k-d
+         inp={'observation/state':state[o].copy(),'prompt':a.prompt,**{'observation/images/'+key:val[o].copy() for key,val in images.items()}}
+-        if rolling:
++        if a.mode=='rolling':
+             req=Request(e,f'{e}:{k}',b,k,o,o,o,(b>0,)*10,hz)
+             inp['rolling_rtc']=req.to_dict()
+-        start=time.perf_counter();result=policy.infer(inp);lat.append((time.perf_counter()-start)*1000)
++        start=time.perf_counter()
++        if a.mode=='conditional-fresh':
++            result,previous=fresh_conditioned(policy,inp,d,previous,a.fresh_nfe)
++        else:
++            result=policy.infer(inp)
++        lat.append((time.perf_counter()-start)*1000)
++        nfes.append(a.fresh_nfe if a.mode=='conditional-fresh' else result.get('roll/nfe'))
+         y=np.asarray(result['actions'],np.float32)
+         if y.ndim!=2 or y.shape[1]!=16 or len(y)<10 or (rolling and len(y)!=10) or not np.isfinite(y).all():raise ValueError('unexpected model output')
+-        if rolling and (result['roll/start_step']!=k or result['roll/nfe']!=(4 if b==0 else 1)):raise ValueError('rolling protocol mismatch')
++        if a.mode=='rolling' and (result['roll/start_step']!=k or result['roll/nfe']!=(4 if b==0 else 1)):raise ValueError('rolling protocol mismatch')
+         pred.append(y[:10])
+     if not pred:raise ValueError('episode shorter than 10 steps')
+     y=np.concatenate(pred);report=metrics(y,actions[:len(y)])
+-    report.update(scope='offline replay; recorded observations, not closed-loop execution',config=a.config,checkpoint=a.checkpoint,episode=str(a.episode),mode=a.mode,delay=a.delay,policy_hz=hz,seed=a.seed,latency_ms=lat)
++    report.update(scope='offline replay; recorded observations, not closed-loop execution',config=a.config,checkpoint=a.checkpoint,episode=str(a.episode),mode=a.mode,delay=a.delay,policy_hz=hz,seed=a.seed,latency_ms=lat,nfe=nfes)
+     a.out.parent.mkdir(parents=True,exist_ok=True);a.out.write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+ 
+ if __name__=='__main__':main()
+diff --git a/scripts/rolling_torch_preflight.py b/scripts/rolling_torch_preflight.py
+new file mode 100644
+index 0000000..ac97c3b
+--- /dev/null
++++ b/scripts/rolling_torch_preflight.py
+@@ -0,0 +1,91 @@
++#!/usr/bin/env python3
++"""Native Torch validation gate; no hardware. Use converted or trained weights.
++Requires the exact OpenPI fork's transformers replacement. No checkpoint writes.
++"""
++import argparse
++import dataclasses
++import json
++from pathlib import Path
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument('--config',default='pi05_teleavatar_v2_rolling_rtc_torch')
++    p.add_argument('--weights',required=True,type=Path,help='checkpoint root containing model.safetensors')
++    p.add_argument('--device',default='cuda')
++    p.add_argument('--precision',choices=['float32','bfloat16'],default='bfloat16')
++    p.add_argument('--forward',action='store_true')
++    p.add_argument('--backward',action='store_true')
++    p.add_argument('--real-batch',action='store_true',help='one real normalized LeRobot batch for backward')
++    p.add_argument('--optimizer-step',action='store_true',help='optional in-memory AdamW step; no file writes, high RAM')
++    p.add_argument('--atol',type=float,default=.03)
++    p.add_argument('--rtol',type=float,default=.03)
++    a=p.parse_args()
++    if (a.real_batch or a.optimizer_step) and not a.backward:
++        p.error('--real-batch/--optimizer-step require --backward')
++    import torch
++    import jax
++    import safetensors.torch
++    from openpi.models.model import Observation
++    from openpi.models_pytorch.rolling_pi05 import make_model
++    from openpi.models_pytorch.pi0_pytorch import PI0Pytorch
++    from openpi.models_pytorch import rolling_rtc as roll
++    from openpi.training import config
++    torch.manual_seed(42)
++    cfg=config.get_config(a.config)
++    mcfg=dataclasses.replace(cfg.model,dtype=a.precision)
++    # Compare actual native module key and shape sets, not only source AST.
++    native=PI0Pytorch(dataclasses.replace(mcfg,rolling_prefix_steps=0,rtc_training_max_delay=0))
++    expected={k:tuple(v.shape) for k,v in native.state_dict().items()}
++    del native
++    model=make_model(mcfg)
++    assert {k:tuple(v.shape) for k,v in model.state_dict().items()}==expected
++    result=safetensors.torch.load_model(model,a.weights/'model.safetensors',strict=True)
++    model.to(a.device).eval()
++    report={'state_dict_shapes':'PASS','strict_load':str(result),'keys':len(expected),'device':a.device,'precision':a.precision,'forward':'NOT RUN','backward':'NOT RUN'}
++    audit=a.weights/'conversion_audit.json'
++    report['conversion_audit']=json.loads(audit.read_text()) if audit.exists() else 'UNAVAILABLE: strict reload alone does not establish source weight provenance'
++    device=torch.device(a.device)
++    def obs(delay,valid):
++        return Observation.from_dict({'image':{k:torch.zeros(1,3,224,224,device=device) for k in ('base_0_rgb','left_wrist_0_rgb','right_wrist_0_rgb')},'image_mask':{k:torch.ones(1,dtype=torch.bool,device=device) for k in ('base_0_rgb','left_wrist_0_rgb','right_wrist_0_rgb')},'state':torch.zeros(1,32,device=device),'tokenized_prompt':torch.ones(1,mcfg.max_token_len,dtype=torch.long,device=device),'tokenized_prompt_mask':torch.ones(1,mcfg.max_token_len,dtype=torch.bool,device=device),'action_history_valid':valid,'rolling_delay':torch.tensor([delay],device=device,dtype=torch.float32)})
++    if a.forward:
++        with torch.no_grad():
++            cases=[]
++            for d,h in [(0,0),(4,3),(10,0)]:
++                valid=(torch.arange(50,device=device)[None,:]>=10-d-h)
++                o=obs(d,valid);z=torch.where(valid[...,None],torch.randn(1,50,32,device=device),0.);t=roll.schedule(device)[0][None,:]
++                prefix=model.rolling_prefix(o);cache=model.rolling_prefix_cache(o)
++                n=cache[1].get_seq_length()
++                full=model.rolling_velocity(o,z,t,valid,prefix=prefix)[:,10:]
++                cached=model.rolling_velocity(o,z,t,valid,prefix_cache=cache)[:,10:]
++                torch.testing.assert_close(full,cached,atol=a.atol,rtol=a.rtol)
++                assert cache[1].get_seq_length()==n
++                cases.append({'delay':d,'history':h,'max_abs_error':float((full-cached).abs().max())})
++            valid=torch.ones(1,50,dtype=torch.bool,device=device);o=obs(0,valid);z=torch.randn(1,50,32,device=device);prefix=model.rolling_prefix(o)
++            s=torch.tensor([.6],device=device)
++            # Compare scalar native conditioning and expanded token conditioning
++            # on the exact same weights. G=1 full conditional FM is not native FM.
++            v1=model.rolling_velocity(o,z,s,valid,prefix=prefix)
++            v2=model.rolling_velocity(o,z,s[:,None].expand(1,50),valid,prefix=prefix)
++            torch.testing.assert_close(v1,v2,atol=a.atol,rtol=a.rtol)
++            report['forward']={'joint_cached':cases,'scalar_token_max_error':float((v1-v2).abs().max())}
++    if a.backward:
++        model.train();model.gradient_checkpointing_enable()
++        if a.real_batch:
++            from openpi.training import data_loader
++            c=dataclasses.replace(cfg,batch_size=1,num_workers=0)
++            o,acts=next(iter(data_loader.create_data_loader(c,framework='pytorch',shuffle=False,num_batches=1)))
++            o=jax.tree.map(lambda x:x.to(device),o);acts=acts.to(device).float()
++        else:
++            valid=torch.ones(1,50,dtype=torch.bool,device=device);o=obs(6,valid);acts=torch.randn(1,50,32,device=device)
++        loss=model(o,acts).mean();loss.backward()
++        grads=[v.grad for v in model.parameters() if v.grad is not None]
++        assert grads and torch.isfinite(loss) and all(torch.isfinite(g).all() for g in grads)
++        report['backward']={'loss':float(loss.detach()),'gradient_tensors':len(grads),'real_batch':a.real_batch}
++        if a.optimizer_step:
++            optimizer=torch.optim.AdamW(model.parameters(),lr=1e-6)
++            optimizer.step();optimizer.zero_grad(set_to_none=True)
++            report['optimizer_step']='PASS (in-memory only)'
++    print(json.dumps(report,indent=2))
++
++if __name__=='__main__': main()
+diff --git a/scripts/train_pytorch.py b/scripts/train_pytorch.py
+index c7ddd2b..a38680e 100644
+--- a/scripts/train_pytorch.py
++++ b/scripts/train_pytorch.py
+@@ -25,6 +25,7 @@ Multi-Node Training:
+ 
+ import dataclasses
+ import gc
++import json
+ import logging
+ import os
+ import platform
+@@ -41,7 +42,9 @@ import tqdm
+ import wandb
+ 
+ import openpi.models.pi0_config
+-import openpi.models_pytorch.pi0_pytorch
++from openpi.models_pytorch.rolling_pi05 import make_model
++from openpi.models_pytorch.pretrained import checkpoint_metadata, validate_torch_checkpoint
++from openpi_client.rolling_rtc_protocol import checkpoint_contract, validate_checkpoint_contract
+ import openpi.shared.normalize as _normalize
+ import openpi.training.config as _config
+ import openpi.training.data_loader as _data
+@@ -152,7 +155,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
+         return
+ 
+     # Only save if it's time to save or if it's the final step
+-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
++    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
+         # Create temporary directory for atomic checkpoint saving
+         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
+         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
+@@ -182,6 +185,14 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
+         if norm_stats is not None and data_config.asset_id is not None:
+             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
+ 
++        if data_config.rolling_policy_hz is not None:
++            if norm_stats is None or data_config.asset_id is None:
++                raise ValueError("rolling checkpoints need normalization assets")
++            (tmp_ckpt_dir / "assets" / "rolling_rtc_contract.json").write_text(
++                json.dumps(checkpoint_contract(data_config), sort_keys=True))
++            (tmp_ckpt_dir / "assets" / "rolling_torch_contract.json").write_text(
++                json.dumps(checkpoint_metadata(config, tmp_ckpt_dir / "assets", data_config), sort_keys=True))
++
+         # Atomically move temp directory to final location
+         if final_ckpt_dir.exists():
+             shutil.rmtree(final_ckpt_dir)
+@@ -307,6 +318,11 @@ def log_memory_usage(device, step, phase="unknown"):
+ 
+ 
+ def train_loop(config: _config.TrainConfig):
++    rolling = bool(getattr(config.model, "rolling_prefix_steps", 0))
++    if rolling and not config.resume and config.pytorch_weight_path is None:
++        raise ValueError("Rolling Torch fine-tuning requires --pytorch-weight-path (converted pi05_base root)")
++    if rolling and config.ema_decay is not None:
++        raise ValueError("Torch trainer has no EMA; use the _torch recipe")
+     use_ddp, local_rank, device = setup_ddp()
+     is_main = (not use_ddp) or (dist.get_rank() == 0)
+     set_seed(config.seed, local_rank)
+@@ -406,7 +422,7 @@ def train_loop(config: _config.TrainConfig):
+         # Update dtype to match pytorch_training_precision
+         object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
+ 
+-    model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
++    model = make_model(model_cfg).to(device)
+ 
+     if hasattr(model, "gradient_checkpointing_enable"):
+         enable_gradient_checkpointing = True
+@@ -439,12 +455,12 @@ def train_loop(config: _config.TrainConfig):
+         )
+ 
+     # Load weights from weight_loader if specified (for fine-tuning)
+-    if config.pytorch_weight_path is not None:
++    if config.pytorch_weight_path is not None and not resuming:
+         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
+ 
+         model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+         safetensors.torch.load_model(
+-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
++            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path, strict=True
+         )
+         logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+ 
+@@ -466,6 +482,13 @@ def train_loop(config: _config.TrainConfig):
+     # Load checkpoint if resuming
+     global_step = 0
+     if resuming:
++        if rolling:
++            step = get_latest_checkpoint_step(config.checkpoint_dir)
++            assets = config.checkpoint_dir / str(step) / "assets"
++            validate_checkpoint_contract(assets, data_config)
++            validate_torch_checkpoint(config, assets, data_config)
++            if data_config.norm_stats is None or json.loads(_normalize.serialize_json(data_config.norm_stats)) != json.loads((assets / data_config.asset_id / "norm_stats.json").read_text()):
++                raise ValueError("resume normalization differs from checkpoint")
+         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+         logging.info(f"Resumed training from step {global_step}")
+ 
+@@ -534,6 +557,8 @@ def train_loop(config: _config.TrainConfig):
+                 losses = torch.tensor(losses, device=device, dtype=torch.float32)
+ 
+             loss = losses.mean()
++            if rolling and not torch.isfinite(loss):
++                raise FloatingPointError("nonfinite rolling loss")
+ 
+             # Backward pass
+             loss.backward()
+@@ -543,7 +568,7 @@ def train_loop(config: _config.TrainConfig):
+                 log_memory_usage(device, global_step, "after_backward")
+ 
+             # Gradient clipping
+-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
++            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm, error_if_nonfinite=rolling)
+ 
+             # Optimizer step
+             optim.step()
+diff --git a/scripts/v5_native_smoke.py b/scripts/v5_native_smoke.py
+index ac7fc28..1023276 100644
+--- a/scripts/v5_native_smoke.py
++++ b/scripts/v5_native_smoke.py
+@@ -26,6 +26,8 @@ def main():
+         assert out['roll/nfe']==(4 if i==0 else 1) and out['roll/start_step']==k
+         assert np.asarray(out['actions']).shape==(10,16) and np.isfinite(out['actions']).all()
+     report={'scope':'offline native synthetic inputs, no robot','latency_ms':durations,'policy_hz':hz,'devices':[str(d) for d in jax.devices()]}
++    if a.check_loss and pol._is_pytorch_model:
++        raise ValueError("Torch gradient verification: use rolling_torch_preflight.py --backward")
+     if a.check_loss:
+         from flax import nnx
+         o=cfg.model.fake_obs(1).replace(rolling_delay=jnp.array([6.]),action_history_valid=jnp.ones((1,50),bool))
+diff --git a/src/openpi/models/model.py b/src/openpi/models/model.py
+index ea22c7a..9459c8d 100644
+--- a/src/openpi/models/model.py
++++ b/src/openpi/models/model.py
+@@ -250,8 +250,13 @@ class BaseModelConfig(abc.ABC):
+ 
+     def load_pytorch(self, train_config, weight_path: str):
+         logger.info(f"train_config: {train_config}")
+-        model = pi0_pytorch.PI0Pytorch(config=train_config.model)
+-        safetensors.torch.load_model(model, weight_path)
++        from openpi.models_pytorch.rolling_pi05 import make_model
++
++        cfg = train_config.model
++        if getattr(cfg, "rolling_prefix_steps", 0):
++            cfg = dataclasses.replace(cfg, dtype=train_config.pytorch_training_precision)
++        model = make_model(cfg)
++        safetensors.torch.load_model(model, weight_path, strict=True)
+         return model
+ 
+     @abc.abstractmethod
+diff --git a/src/openpi/models/pi0_config.py b/src/openpi/models/pi0_config.py
+index ff7a769..d01de45 100644
+--- a/src/openpi/models/pi0_config.py
++++ b/src/openpi/models/pi0_config.py
+@@ -35,7 +35,7 @@ class Pi0Config(_model.BaseModelConfig):
+     # [0, rtc_training_max_delay], driven at timestep 0 and excluded from the loss. Required
+     # for `RTCMode.TRAINED` inference; `RTCMode.GUIDED` is training-free and needs nothing.
+     rtc_training_max_delay: int = 0
+-    # Parameter-free, JAX-only boundary-aligned historical and RTC prefix.
++    # Parameter-free boundary-aligned historical and RTC prefix.
+     rolling_prefix_steps: int = 0
+     rolling_staircase_probability: float = 0.25
+     # Historical context: full available prefix most often, sometimes partial/empty.
+diff --git a/src/openpi/models_pytorch/pi0_pytorch.py b/src/openpi/models_pytorch/pi0_pytorch.py
+index 25f0580..9e3fbfe 100644
+--- a/src/openpi/models_pytorch/pi0_pytorch.py
++++ b/src/openpi/models_pytorch/pi0_pytorch.py
+@@ -29,8 +29,10 @@ def create_sinusoidal_pos_embedding(
+     if dimension % 2 != 0:
+         raise ValueError(f"dimension ({dimension}) must be divisible by 2")
+ 
+-    if time.ndim != 1:
+-        raise ValueError("The time tensor is expected to be of shape `(batch_size, )`.")
++    if time.ndim not in (1, 2):
++        raise ValueError("time must be [B] or [B,H]")
++    shape = time.shape
++    time = time.reshape(-1)
+ 
+     dtype = get_safe_dtype(torch.float64, device.type)
+     fraction = torch.linspace(0.0, 1.0, dimension // 2, dtype=dtype, device=device)
+@@ -39,7 +41,7 @@ def create_sinusoidal_pos_embedding(
+     # Compute the outer product
+     scaling_factor = 1.0 / period * 2 * math.pi
+     sin_input = scaling_factor[None, :] * time[:, None]
+-    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
++    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1).reshape(*shape, dimension)
+ 
+ 
+ def sample_beta(alpha, beta, bsize, device):
+@@ -109,7 +111,8 @@ class PI0Pytorch(nn.Module):
+             self.action_time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
+ 
+         torch.set_float32_matmul_precision("high")
+-        self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
++        if not config.rolling_prefix_steps:
++            self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
+ 
+         # Initialize gradient checkpointing flag
+         self.gradient_checkpointing_enabled = False
+@@ -268,7 +271,7 @@ class PI0Pytorch(nn.Module):
+ 
+         # Fuse timestep + action information using an MLP
+         def action_proj_func(noisy_actions):
+-            return self.action_in_proj(noisy_actions)
++            return self.action_in_proj(noisy_actions.to(self.action_in_proj.weight.dtype))
+ 
+         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
+ 
+@@ -287,7 +290,7 @@ class PI0Pytorch(nn.Module):
+         else:
+             # time MLP (for adaRMS)
+             def time_mlp_func(time_emb):
+-                x = self.time_mlp_in(time_emb)
++                x = self.time_mlp_in(time_emb.to(self.time_mlp_in.weight.dtype))
+                 x = F.silu(x)  # swish == silu
+                 x = self.time_mlp_out(x)
+                 return F.silu(x)
+diff --git a/src/openpi/models_pytorch/pretrained.py b/src/openpi/models_pytorch/pretrained.py
+new file mode 100644
+index 0000000..8f4ceac
+--- /dev/null
++++ b/src/openpi/models_pytorch/pretrained.py
+@@ -0,0 +1,65 @@
++"""Audit JAX->Torch mapping before the converted file can hide missing weights."""
++import torch
++
++# HF allocates an extra action-expert vocabulary head; OpenPI uses .model only.
++# JAX action expert has no corresponding output vocabulary projection.
++UNUSED_EXPERT_HEAD = 'paligemma_with_expert.gemma_expert.lm_head.weight'
++
++
++def load_converted(model, mapped):
++    expected = model.state_dict()
++    extra = set(mapped)-set(expected)
++    if extra:
++        raise ValueError(f'unmapped source keys: {sorted(extra)}')
++    for key, value in mapped.items():
++        if value.shape != expected[key].shape:
++            raise ValueError(f'shape mismatch: {key}: {value.shape} != {expected[key].shape}')
++    # Account for native tied parameters without inventing weights. Parameter
++    # identity, not equal shapes, is the authority for tying.
++    aliases = {}
++    for name, param in model.named_parameters(remove_duplicate=False):
++        aliases.setdefault(id(param), []).append(name)
++    weights = dict(mapped)
++    inherited_aliases = []
++    for names in aliases.values():
++        provided = [n for n in names if n in weights]
++        if provided:
++            src = weights[provided[0]]
++            if any(not torch.equal(src,weights[n]) for n in provided[1:]):
++                raise ValueError(f'conflicting tied weights {provided}')
++            for n in names:
++                if n in expected and n not in weights:
++                    weights[n] = src
++                    inherited_aliases.append(n)
++    missing = set(expected)-set(weights)
++    forbidden = missing-{UNUSED_EXPERT_HEAD}
++    if forbidden:
++        raise ValueError(f'missing converted weights: {sorted(forbidden)}')
++    # This tensor has no source in JAX and is unused in action inference.
++    # Deterministic zero instead of an unreported random initialization.
++    if UNUSED_EXPERT_HEAD in missing:
++        weights[UNUSED_EXPERT_HEAD] = torch.zeros_like(expected[UNUSED_EXPERT_HEAD])
++    model.load_state_dict(weights, strict=True)
++    return {'mapped_keys':len(mapped), 'tied_aliases':sorted(inherited_aliases),
++            'host_only_unused_keys':sorted(missing), 'unmapped_active_keys':[],
++            'active_key_coverage':1.0}
++
++
++def checkpoint_metadata(config, assets, data_config):
++    """Torch-specific contract; leave the V5 wire/JAX contract unchanged."""
++    import hashlib
++    from pathlib import Path
++    stats = Path(assets)/data_config.asset_id/'norm_stats.json'
++    return {'schema':'rolling_torch_v6', 'precision':config.pytorch_training_precision,
++            'paligemma_variant':config.model.paligemma_variant,
++            'action_expert_variant':config.model.action_expert_variant,
++            'action_dim':config.model.action_dim,
++            'norm_stats_sha256':hashlib.sha256(stats.read_bytes()).hexdigest()}
++
++
++def validate_torch_checkpoint(config, assets, data_config):
++    import json
++    from pathlib import Path
++    file = Path(assets)/'rolling_torch_contract.json'
++    if not file.exists() or json.loads(file.read_text()) != checkpoint_metadata(config,assets,data_config):
++        raise ValueError('Torch rolling checkpoint precision/model/normalization contract mismatch')
+diff --git a/src/openpi/models_pytorch/rolling_pi05.py b/src/openpi/models_pytorch/rolling_pi05.py
+new file mode 100644
+index 0000000..ec65ecb
+--- /dev/null
++++ b/src/openpi/models_pytorch/rolling_pi05.py
+@@ -0,0 +1,111 @@
++"""Thin parameter-preserving OpenPI PyTorch host adapter."""
++import torch
++import torch.nn.functional as F
++from openpi.models_pytorch.pi0_pytorch import PI0Pytorch, create_sinusoidal_pos_embedding
++from openpi.models_pytorch import rolling_rtc as roll
++from openpi_client.rolling_rtc_protocol import H, C, K
++
++
++class RollingPI05(PI0Pytorch):
++    def __init__(self, config):
++        if (config.pi05, config.action_horizon, config.action_dim, config.rolling_prefix_steps, config.rtc_training_max_delay) != (True,H,32,C,C):
++            raise ValueError('V6 requires pi05 H=50 D=32 C=10, trained RTC')
++        if (config.paligemma_variant,config.action_expert_variant) != ('gemma_2b','gemma_300m'):
++            raise ValueError('V6 Torch supports native full-FT variants, not JAX LoRA')
++        super().__init__(config)
++        self.rolling_prefix_steps = C
++        self.action_horizon = H
++        self.action_dim = config.action_dim
++
++    def rolling_velocity(self, observation, z, time, action_valid, *, prefix=None, prefix_cache=None):
++        """Same layout, time embedding and head for joint and cached forward."""
++        if (prefix is None) == (prefix_cache is None):
++            raise ValueError('provide exactly one prefix or prefix_cache')
++        suffix, _, _, cond = self.embed_suffix(observation.state, z, time)
++        # Separate physical observation offset; same parameter-free formula as V5.2.
++        r = (torch.arange(H, device=z.device, dtype=torch.float32)[None,:]-C)/C
++        delay = observation.rolling_delay.float().reshape(-1,1)/C
++        def phase(x):
++            return create_sinusoidal_pos_embedding(x, suffix.shape[-1], .5, 8., device=z.device)
++        suffix = suffix + (.1*(phase(r+delay)-phase(r))).to(suffix.dtype)
++        host = self.paligemma_with_expert
++        dtype = host.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
++        suffix = suffix.to(dtype)
++        if prefix_cache is None:
++            pe, pm = prefix
++            pp,ap,pa,aa = roll.attention_layout(pm,action_valid)
++            mask = torch.cat([F.pad(pa,(0,H)),aa],dim=1)
++            (_,out),_ = host.forward(attention_mask=self._prepare_attention_masks_4d(mask), position_ids=torch.cat([pp,ap],1), inputs_embeds=[pe.to(dtype),suffix], use_cache=False, adarms_cond=[None,cond])
++        else:
++            pm,kv = prefix_cache
++            _,ap,_,aa = roll.attention_layout(pm,action_valid)
++            host.gemma_expert.model.config._attn_implementation = 'eager'
++            (_,out),_ = host.forward(attention_mask=self._prepare_attention_masks_4d(aa),position_ids=ap,past_key_values=kv,inputs_embeds=[None,suffix],use_cache=False,adarms_cond=[None,cond])
++        return self.action_out_proj(out[:,-H:].to(self.action_out_proj.weight.dtype)).float()
++
++    def rolling_prefix(self, observation, *, train=False):
++        images, masks, tokens, token_mask, _ = self._preprocess_observation(observation, train=train)
++        pe,pm,_ = self.embed_prefix(images,masks,tokens,token_mask)
++        return pe,pm
++
++    def rolling_prefix_cache(self, observation):
++        pe,pm = self.rolling_prefix(observation,train=False)
++        host = self.paligemma_with_expert
++        host.paligemma.language_model.config._attn_implementation = 'eager'
++        dtype = host.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
++        pa = pm[:,:,None] & pm[:,None,:]
++        _,kv = host.forward(attention_mask=self._prepare_attention_masks_4d(pa),position_ids=pm.long().cumsum(1)-1,inputs_embeds=[pe.to(dtype),None],use_cache=True)
++        return pm,kv
++
++    def forward(self, observation, actions, noise=None, time=None, *, history_lengths=None):
++        """Native trainer contract [B,H,D]; deterministic overrides for testing."""
++        b = actions.shape[0]
++        valid = observation.action_history_valid
++        delay = observation.rolling_delay
++        if valid is None or delay is None or valid.shape!=(b,H) or delay.shape!=(b,) or actions.shape!=(b,H,32):
++            raise ValueError('expected aligned actions, validity and physical delay')
++        valid = valid.bool()
++        if not torch.isfinite(delay).all() or not ((delay>=0)&(delay<=C)&(delay==delay.long())).all():
++            raise ValueError('invalid observation delay')
++        if not (valid[:,:C] | (torch.arange(C,device=actions.device)[None,:] < C-delay[:,None])).all() or not valid[:,C].all():
++            raise ValueError('missing committed or first future action')
++        if history_lengths is None:
++            history_lengths = roll.sample_history_lengths(b,actions.device,self.config.rolling_history_full_probability,self.config.rolling_history_empty_probability)
++        prefix_valid = roll.context_valid(valid[:,:C],delay,history_lengths)
++        attention_valid = torch.cat([prefix_valid,valid[:,C:]],1)
++        if time is None:
++            time = roll.training_times(self.sample_time,b,actions.device,self.config.rolling_staircase_probability)
++        if time.shape!=(b,H) or not (time[:,:C]==0).all() or not ((time[:,C:]>0)&(time[:,C:]<=1)).all():
++            raise ValueError('expected clean context and positive future flow time')
++        if noise is None:
++            noise = self.sample_noise(actions.shape,actions.device)
++        z,target = roll.training_input(actions,noise,time,attention_valid)
++        pred = self.rolling_velocity(observation,z,time,attention_valid,prefix=self.rolling_prefix(observation,train=self.training))
++        return roll.masked_velocity_mse(pred,target,valid,time)
++
++    def sample_actions(self, *args, **kwargs):
++        raise RuntimeError("RollingPI05 must use sample_actions_rolling via its plan protocol")
++
++    @torch.no_grad()
++    def sample_actions_rolling(self, device, observation, *, prev_latent=None, prefix_valid=None, chunk_size=C, refinement_steps=K, noise=None):
++        if (chunk_size,refinement_steps)!=(C,K) or self.training:
++            raise ValueError('rolling sampling requires eval mode and fixed geometry')
++        b=observation.state.shape[0]
++        if observation.rolling_delay is None:
++            raise ValueError('missing physical observation delay')
++        if prefix_valid is None:
++            prefix_valid=torch.full((b,C),prev_latent is not None,dtype=torch.bool,device=device)
++        valid=torch.cat([prefix_valid,torch.ones(b,H-C,dtype=torch.bool,device=device)],1)
++        cache=self.rolling_prefix_cache(observation)
++        if noise is None:
++            noise=self.sample_noise((b,H if prev_latent is None else C,32),device)
++        return roll.update(lambda z,t:self.rolling_velocity(observation,z,t,valid,prefix_cache=cache),noise,prev_latent=prev_latent,prefix_valid=prefix_valid)
++
++
++def make_model(config):
++    """One factory for training and loading; baseline remains unchanged."""
++    if config.rolling_prefix_steps:
++        return RollingPI05(config)
++    if config.rtc_training_max_delay:
++        raise NotImplementedError('standalone Torch RTC is not implemented in this fork; use rolling or native baseline')
++    return PI0Pytorch(config)
+diff --git a/src/openpi/models_pytorch/rolling_rtc.py b/src/openpi/models_pytorch/rolling_rtc.py
+new file mode 100644
+index 0000000..e0ed84b
+--- /dev/null
++++ b/src/openpi/models_pytorch/rolling_rtc.py
+@@ -0,0 +1,120 @@
++"""Tensor-only instant FM + RTC core. No model parameters, robot or JAX imports.
++
++H=50 = 10 known-context slots + 40 generation slots. All times use OpenPI's
++noise-at-one convention. Cache is post-update, before the next ten-step shift.
++"""
++import torch
++from openpi_client.rolling_rtc_protocol import H, C, K
++
++GROUP_COUNTS = tuple(g for g in range(1, H-C+1) if (H-C) % g == 0)
++
++
++def schedule(device=None):
++    warm = torch.arange(K+1, dtype=torch.float32, device=device)/K
++    target = (warm-1/K).clamp_min(0)
++    cold = torch.maximum(target[None, :], 1-torch.arange(K+1, device=device)[:, None]/K)
++    cold[:, 0] = 0
++    return tuple(x.repeat_interleave(C, dim=-1) for x in (warm, target, cold))
++
++
++def context_valid(valid, delay, history_lengths):
++    boundary = C-delay.long()[:, None]
++    return valid & (torch.arange(C, device=valid.device)[None, :] >= (boundary-history_lengths[:, None]).clamp_min(0))
++
++
++def sample_history_lengths(batch, device, full=.7, empty=.1):
++    u = torch.rand(batch, device=device)
++    partial = torch.randint(1, C, (batch,), device=device)
++    return torch.where(u < full, C, torch.where(u < full+empty, 0, partial))
++
++
++def grouped_times(sample_time, batch, groups, device):
++    if groups not in GROUP_COUNTS:
++        raise ValueError('group count must divide future horizon')
++    # Use host sampler, not a new Beta convention. Only time samples flatten.
++    return sample_time(batch*groups, device).reshape(batch, groups).sort(dim=-1).values.repeat_interleave((H-C)//groups, dim=-1)
++
++
++def training_times(sample_time, batch, device, staircase_probability=.5):
++    warm, _, cold = schedule(device)
++    u = torch.rand(batch, 1, device=device)
++    g = GROUP_COUNTS[1+int(torch.randint(len(GROUP_COUNTS)-1, ()).item())]
++    a = staircase_probability
++    b = a+(1-a)*.4
++    c = b+(1-a)*.4
++    rows = cold[torch.randint(K, (batch,), device=device)]
++    random = torch.cat([torch.zeros(batch, C, device=device), torch.where(u<c, grouped_times(sample_time,batch,g,device), grouped_times(sample_time,batch,1,device))], dim=-1)
++    return torch.where(u<a, warm, torch.where(u<b, rows, random))
++
++
++def attention_layout(prefix_valid, action_valid):
++    pp = prefix_valid.long().cumsum(1)-1
++    ap = prefix_valid.long().sum(1)[:, None]+torch.arange(H, device=action_valid.device)[None, :]
++    pa = prefix_valid[:, :, None] & prefix_valid[:, None, :]
++    aa = action_valid[:, :, None] & torch.cat([prefix_valid, action_valid], 1)[:, None, :]
++    return pp, ap, pa, aa
++
++
++def masked_velocity_mse(predicted, target, valid, time):
++    """[B,H,D] (native Torch trainer reduces mean); no direct context loss."""
++    mask = valid & (time>0) & (torch.arange(H, device=valid.device)[None, :]>=C)
++    p = torch.where(mask[..., None], predicted.float(), 0.)
++    y = torch.where(mask[..., None], target.float(), 0.)
++    return (p-y).square()*H/mask.sum(1).clamp_min(1)[:, None, None]
++
++
++def training_input(actions, noise, time, valid):
++    """Return noisy actions and the native instantaneous velocity target."""
++    z = torch.where(time[..., None]==0, actions, time[..., None]*noise+(1-time[..., None])*actions)
++    return torch.where(valid[..., None], z, 0.), noise-actions
++
++
++def update(predict, noise, *, prev_latent=None, prefix_valid=None):
++    b, n, d = noise.shape
++    warm, target, cold = schedule(noise.device)
++    if prefix_valid is None:
++        prefix_valid = torch.full((b,C), prev_latent is not None, dtype=torch.bool, device=noise.device)
++    if prefix_valid.shape != (b,C) or prefix_valid.dtype != torch.bool:
++        raise ValueError('prefix_valid must be bool [B,10]')
++    def step(z, t, nxt):
++        velocity = predict(z, t.expand(b,H))
++        if velocity.shape != z.shape:
++            raise ValueError('velocity shape mismatch')
++        dt = (nxt-t)[None,:,None]
++        return torch.where(dt != 0, z+dt*velocity, z)
++    if prev_latent is None:
++        if n != H or prefix_valid.any():
++            raise ValueError('cold requires H noise and no known prefix')
++        z = torch.cat([torch.zeros_like(noise[:,:C]), noise[:,C:]], 1)
++        for i in range(K):
++            z = step(z, cold[i], cold[i+1])
++    else:
++        if n!=C or prev_latent.shape!=(b,H,d) or prev_latent.device!=noise.device or prev_latent.dtype!=noise.dtype:
++            raise ValueError('warm cache/noise shape, dtype or device mismatch')
++        z = torch.cat([prev_latent[:,C:], noise], 1)
++        z = torch.cat([torch.where(prefix_valid[...,None], z[:,:C], 0.), z[:,C:]], 1)
++        z = step(z,warm,target)
++    if not torch.isfinite(z).all():
++        raise FloatingPointError("nonfinite active rolling latent")
++    # No alias between caller's executable block and persistent cache.
++    return z[:,C:2*C].clone(), z
++
++
++def fresh(predict, noise, context, *, nfe):
++    """Offline comparison only: restart future from noise, keep known prefix."""
++    b, n, d = noise.shape
++    if n != H or nfe not in (1, 2, 4, 8):
++        raise ValueError('fresh comparison requires H=50 and NFE=1/2/4/8')
++    if context is not None and context.shape != (b,C,d):
++        raise ValueError('fresh prefix shape mismatch')
++    z = torch.cat([torch.zeros_like(noise[:,:C]) if context is None else context, noise[:,C:]],1)
++    for i in range(nfe):
++        t = torch.full((b,H), 1-i/nfe, dtype=torch.float32, device=z.device)
++        t[:,:C] = 0.
++        v = predict(z,t)
++        if v.shape != z.shape:
++            raise ValueError('velocity shape mismatch')
++        z = torch.where(t[...,None]>0,z-v/nfe,z)
++    if not torch.isfinite(z).all():
++        raise FloatingPointError('nonfinite fresh latent')
++    return z[:,C:2*C].clone()
+diff --git a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
+index d052977..e629f2a 100644
+--- a/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
++++ b/src/openpi/models_pytorch/transformers_replace/models/gemma/modeling_gemma.py
+@@ -85,10 +85,12 @@ class GemmaRMSNorm(nn.Module):
+             raise ValueError(f"Expected cond dimension {self.cond_dim}, got {cond.shape[-1]}")
+         
+         #self.dense.to(dtype=torch.bfloat16).to(dtype=torch.float32)
+-        modulation = self.dense(cond)
++        modulation = self.dense(cond.to(self.dense.weight.dtype))
+         # Reshape modulation to broadcast properly: [batch, 1, features] for [batch, seq, features]
+-        if len(x.shape) == 3:  # [batch, seq, features]
++        if x.ndim == 3 and modulation.ndim == 2:
+             modulation = modulation.unsqueeze(1)
++        elif modulation.ndim != x.ndim or modulation.shape[:-1] != x.shape[:-1]:
++            raise ValueError("adaRMSNorm condition must be [B,D] or [B,H,D]")
+         
+         scale, shift, gate = torch.chunk(modulation, 3, dim=-1)
+         
+diff --git a/src/openpi/policies/policy.py b/src/openpi/policies/policy.py
+index 3e09d0a..f0c3fe2 100644
+--- a/src/openpi/policies/policy.py
++++ b/src/openpi/policies/policy.py
+@@ -77,8 +77,8 @@ class Policy(BasePolicy):
+ 
+         self._rtc_config = rtc_config
+         if rolling_config is not None:
+-            if rtc_config is not None or is_pytorch:
+-                raise NotImplementedError("V5 already includes trained RTC; do not stack a second RTC sampler")
++            if rtc_config is not None:
++                raise NotImplementedError("Rolling already includes trained RTC; do not stack a second RTC sampler")
+             if not getattr(model, "pi05", False):
+                 raise ValueError("Rolling Instant currently requires pi05")
+             if getattr(model, "rolling_prefix_steps", 0) != rolling_config.chunk_size:
+@@ -86,9 +86,9 @@ class Policy(BasePolicy):
+             rolling_config.validate(model.action_horizon)
+             if any(getattr(t, "use_delta_joint_actions", False) for t in self._input_transforms):
+                 raise ValueError("Rolling Instant v1 requires absolute joint actions")
+-            self._sample_actions_rolling = nnx_utils.module_jit(
++            self._sample_actions_rolling = (model.sample_actions_rolling if is_pytorch else nnx_utils.module_jit(
+                 model.sample_actions_rolling, static_argnames=("chunk_size", "refinement_steps")
+-            )
++            ))
+         self._rolling_config = rolling_config
+         self._rolling_sessions = SessionStore()
+         # Last chunk returned, in raw model space (guidance has to happen there), so the
+@@ -244,28 +244,36 @@ class Policy(BasePolicy):
+         def generate(previous):
+             transformed = self._input_transform(inputs)
+             transformed["rolling_delay"] = np.float32(request.delay)
+-            transformed = jax.tree.map(lambda x: jnp.asarray(x)[None, ...], transformed)
+-            observation = _model.Observation.from_dict(transformed)
+-            valid = jnp.asarray(request.prefix_valid, dtype=jnp.bool_)[None, :]
+-            old = None if previous is None else jnp.asarray(previous)[None, ...]
+-            next_rng, sample_rng = jax.random.split(self._rng)
+             started = time.monotonic()
+-            chunk, candidate = self._sample_actions_rolling(
+-                sample_rng, observation, prev_latent=old, prefix_valid=valid,
+-                chunk_size=C, refinement_steps=4,
+-            )
+-            # Canonicalize unused padded channels of the generated clean block.
+-            # They are zero in training and never reach the robot.
+-            action_np, cache_np = np.asarray(chunk[0]).copy(), np.asarray(candidate[0]).copy()
++            if self._is_pytorch_model:
++                device = self._pytorch_device
++                transformed = jax.tree.map(lambda x: torch.as_tensor(np.asarray(x).copy(), device=device)[None, ...], transformed)
++                observation = _model.Observation.from_dict(transformed)
++                valid = torch.tensor(request.prefix_valid, dtype=torch.bool, device=device)[None, :]
++                old = None if previous is None else torch.as_tensor(previous, device=device, dtype=torch.float32)[None, ...]
++                chunk, candidate = self._sample_actions_rolling(device, observation, prev_latent=old, prefix_valid=valid, chunk_size=C, refinement_steps=4)
++                action_np = chunk[0].detach().float().cpu().numpy().copy()
++                cache_np = candidate[0].detach().float().cpu().numpy().copy()
++                state_np = transformed["state"][0].detach().float().cpu().numpy()
++            else:
++                transformed = jax.tree.map(lambda x: jnp.asarray(x)[None, ...], transformed)
++                observation = _model.Observation.from_dict(transformed)
++                valid = jnp.asarray(request.prefix_valid, dtype=jnp.bool_)[None, :]
++                old = None if previous is None else jnp.asarray(previous)[None, ...]
++                next_rng, sample_rng = jax.random.split(self._rng)
++                chunk, candidate = self._sample_actions_rolling(sample_rng, observation, prev_latent=old, prefix_valid=valid, chunk_size=C, refinement_steps=4)
++                action_np, cache_np = np.asarray(chunk[0]).copy(), np.asarray(candidate[0]).copy()
++                state_np = np.asarray(transformed["state"][0])
+             if not np.isfinite(action_np).all() or not np.isfinite(cache_np).all():
+                 raise FloatingPointError("nonfinite model output")
+             action_np[:,16:] = 0.
+             cache_np[C:2*C] = action_np
+-            output = self._output_transform({"state":np.asarray(transformed["state"][0]), "actions":action_np})
++            output = self._output_transform({"state":state_np, "actions":action_np})
+             if np.asarray(output["actions"]).shape != (C,16) or not np.isfinite(output["actions"]).all():
+                 raise ValueError("expected valid Teleavatar 16D absolute actions")
+             output["policy_timing"] = {"infer_ms": (time.monotonic()-started)*1000.}
+-            self._rng = next_rng
++            if not self._is_pytorch_model:
++                self._rng = next_rng
+             return output, cache_np
+         from openpi_client.rolling_rtc_protocol import observation_digest
+         return self._rolling_sessions.transact(request, generate, observation_digest=observation_digest(inputs))
+diff --git a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
+index 1146415..b471fdd 100644
+--- a/src/openpi/policies/policy_config.py
++++ b/src/openpi/policies/policy_config.py
+@@ -59,18 +59,25 @@ def create_trained_policy(
+ 
+     data_config = train_config.data.create(train_config.assets_dirs, train_config.model)
+     if getattr(train_config.model, "rolling_prefix_steps", 0):
+-        if is_pytorch or rtc_config is not None:
+-            raise ValueError("V5 uses the native JAX rolling RTC path, not a second RTC sampler")
++        if rtc_config is not None:
++            raise ValueError("Rolling already includes trained RTC; do not stack another RTC sampler")
+         rolling_config = rolling_config or _rolling.RollingInstantConfig()
+         if data_config.rolling_policy_hz is None:
+             raise ValueError("rolling_policy_hz must match dataset FPS")
+         validate_checkpoint_contract(checkpoint_dir / 'assets', data_config)
++        if is_pytorch:
++            from openpi.models_pytorch.pretrained import validate_torch_checkpoint
++
++            validate_torch_checkpoint(train_config, checkpoint_dir / 'assets', data_config)
+         if norm_stats is not None:
+             raise ValueError('V5 serving must use the checkpoint normalization assets')
++    elif rolling_config is not None:
++        raise ValueError("rolling mode requires a rolling training recipe")
+     logging.info("Loading model...")
+     if is_pytorch:
+         model = train_config.model.load_pytorch(train_config, weight_path)
+-        model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
++        if rolling_config is None:
++            model.paligemma_with_expert.to_bfloat16_for_selected_params("bfloat16")
+     else:
+         model = train_config.model.load(
+             _model.restore_params(checkpoint_dir / "params", dtype=jnp.bfloat16),
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 8c372a9..be43b6d 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -1456,6 +1456,13 @@ _rolling_base = next(c for c in _CONFIGS if c.name == "pi05_teleavatar_v2")
+ _CONFIGS.extend(make_rolling_rtc_config(_rolling_base, repo_id=_ROLLING_DATASET,
+     policy_hz=_ROLLING_POLICY_HZ, lora=lora) for lora in (False, True))
+ 
++# Separate Torch entry; original JAX recipes are unchanged. The native Torch
++# trainer does not implement the JAX LoRA/freeze-filter or EMA algorithms.
++_CONFIGS.append(dataclasses.replace(
++    next(c for c in _CONFIGS if c.name == "pi05_teleavatar_v2_rolling_rtc"),
++    name="pi05_teleavatar_v2_rolling_rtc_torch", ema_decay=None,
++))
++
+ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
+     raise ValueError("Config names must be unique.")
+ _CONFIGS_DICT = {config.name: config for config in _CONFIGS}

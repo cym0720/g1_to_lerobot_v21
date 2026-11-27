@@ -1,0 +1,474 @@
+diff --git a/packages/openpi-client/src/openpi_client/rolling_rtc_client.py b/packages/openpi-client/src/openpi_client/rolling_rtc_client.py
+index 070ed74..f44862c 100644
+--- a/packages/openpi-client/src/openpi_client/rolling_rtc_client.py
++++ b/packages/openpi-client/src/openpi_client/rolling_rtc_client.py
+@@ -10,19 +10,22 @@ from .rolling_rtc_protocol import VERSION, H, C, LAYOUT
+ 
+ 
+ class RollingClient:
+-    def __init__(self, policy, driver, *, policy_hz, mode="async", **timing):
++    def __init__(self, policy, driver, *, policy_hz, mode="async", action_layout=LAYOUT, action_dim=16, **timing):
+         metadata = policy.get_server_metadata().get("rolling_rtc", {})
+-        expected = {"version": VERSION, "horizon": H, "chunk_size": C, "action_layout": LAYOUT}
++        expected = {"version": VERSION, "horizon": H, "chunk_size": C, "action_layout": action_layout}
+         if any(metadata.get(k) != v for k, v in expected.items()) or not np.isclose(metadata.get("policy_hz", -1), policy_hz, rtol=0, atol=1e-6):
+             raise ValueError("server/model/runtime contract mismatch")
++        if metadata.get("action_dim", 16) != action_dim:
++            raise ValueError("server/model action dimension mismatch")
+         for name in ("rolling_rtc_apply", "rolling_rtc_validate", "rolling_rtc_stop", "rolling_rtc_reset"):
+             if not callable(getattr(driver, name, None)):
+                 raise RuntimeError(f"verified driver hook required: {name}")
+-        if getattr(driver, "rolling_rtc_action_layout", None) != LAYOUT:
++        if getattr(driver, "rolling_rtc_action_layout", None) != action_layout:
+             raise ValueError("driver action layout mismatch")
+         self.policy, self.driver = policy, driver
+-        self.runtime = Runtime(policy_hz=policy_hz, mode=mode, **timing)
++        self.runtime = Runtime(policy_hz=policy_hz, mode=mode, action_layout=action_layout, action_dim=action_dim, **timing)
+         self._rpc_lock = Lock()
++        self._lifecycle_lock = Lock()
+         self._stop_lock = Lock()
+         self._stopped = False
+         self._prompt = None
+@@ -38,11 +41,17 @@ class RollingClient:
+     def reset(self):
+         # Do not reset while a blocking RPC or a driver application is outstanding.
+         self.stop("reset")
+-        with self._rpc_lock:
+-            self.runtime.reset()
+-            self.driver.rolling_rtc_reset(self.runtime.episode_id, self.runtime.epoch_ns, self.runtime.hz)
+-            self._prompt = None
+-            self._stopped = False
++        with self._rpc_lock, self._lifecycle_lock:
++            # Keep the old episode faulted until the transport and driver reset succeed.
++            try:
++                if callable(getattr(self.policy, "reset", None)): self.policy.reset()
++                self.runtime.reset()
++                self.driver.rolling_rtc_reset(self.runtime.episode_id, self.runtime.epoch_ns, self.runtime.hz)
++                self._prompt = None
++                self._stopped = False
++            except Exception as exc:
++                self.runtime.invalidate(f"reset failed: {exc}")
++                raise
+ 
+     def infer(self, observation, *, capture_ns, observation_step):
+         with self._rpc_lock:
+@@ -63,7 +72,8 @@ class RollingClient:
+ 
+     def tick(self):
+         try:
+-            return self.runtime.tick(self.driver.rolling_rtc_apply, self.driver.rolling_rtc_validate)
++            with self._lifecycle_lock:
++                return self.runtime.tick(self.driver.rolling_rtc_apply, self.driver.rolling_rtc_validate)
+         except Exception as exc:
+             self.stop(str(exc))
+             raise
+diff --git a/packages/openpi-client/src/openpi_client/rolling_rtc_codec.py b/packages/openpi-client/src/openpi_client/rolling_rtc_codec.py
+new file mode 100644
+index 0000000..26cd35e
+--- /dev/null
++++ b/packages/openpi-client/src/openpi_client/rolling_rtc_codec.py
+@@ -0,0 +1,78 @@
++"""Explicit reversible boundary codec. Never infer units or fabricate a receipt.
++
++A policy's trained action layout is fixed; this converts to a robot's native
++layout. Different action semantics (EEF, delta, velocity, effort vs position)
++require their own codec and compatible checkpoint, not a dimension permutation.
++"""
++from dataclasses import dataclass, replace
++import numpy as np
++from .rolling_rtc_runtime import Receipt
++
++
++@dataclass(frozen=True)
++class ActionCodec:
++    policy_layout: str
++    native_layout: str
++    policy_names: tuple[str, ...]
++    native_names: tuple[str, ...]
++    scale: tuple[float, ...]  # native units per policy unit, in native order
++    offset: tuple[float, ...]
++    lower: tuple[float, ...]  # native safe range (reject, do not silently clip)
++    upper: tuple[float, ...]
++
++    def __post_init__(self):
++        n=len(self.policy_names)
++        if (not self.policy_layout or not self.native_layout or n==0 or
++            len(set(self.policy_names))!=n or len(self.native_names)!=n or set(self.native_names)!=set(self.policy_names)):
++            raise ValueError('action channels must form an explicit bijection')
++        a=np.asarray([self.scale,self.offset,self.lower,self.upper],dtype=np.float64)
++        if a.shape!=(4,n) or not np.isfinite(a).all() or np.any(a[0]==0) or np.any(a[2]>=a[3]):
++            raise ValueError('invalid action unit/range calibration')
++
++    @property
++    def dim(self): return len(self.policy_names)
++
++    def _array(self, action):
++        a=np.asarray(action,dtype=np.float64)
++        if a.ndim<1 or a.shape[-1]!=self.dim or not np.isfinite(a).all():
++            raise ValueError('wrong/nonfinite action schema')
++        return a
++
++    def encode(self, action):
++        indices=[self.policy_names.index(x) for x in self.native_names]
++        a=self._array(action)[...,indices]*self.scale+self.offset
++        if np.any(a<self.lower) or np.any(a>self.upper):
++            raise ValueError('action outside calibrated native bounds')
++        return a
++
++    def decode(self, action):
++        a=(self._array(action)-self.offset)/self.scale
++        indices=[self.native_names.index(x) for x in self.policy_names]
++        return a[...,indices].astype(np.float32)
++
++
++class CodecDriver:
++    """Wrap a verified driver with a reversible action-space adapter.
++
++    Native driver returns actual native controller Receipt and verifies a full
++    native action plan. Measured state is a separate observation, never used as
++    a command receipt. All time/identity fields are passed through unchanged.
++    """
++    def __init__(self, native, codec: ActionCodec):
++        if getattr(native,'rolling_rtc_action_layout',None)!=codec.native_layout:
++            raise ValueError('native driver layout mismatch')
++        self.native=native; self.codec=codec
++        self.rolling_rtc_action_layout=codec.policy_layout
++        self.rolling_rtc_action_dim=codec.dim
++
++    def __getattr__(self, name): return getattr(self.native,name)
++
++    def rolling_rtc_validate(self, plan, capture_ns):
++        return self.native.rolling_rtc_validate(replace(plan,actions=self.codec.encode(plan.actions)),capture_ns)
++
++    def rolling_rtc_apply(self, episode, plan, step, action, due):
++        receipt=self.native.rolling_rtc_apply(episode,plan,step,self.codec.encode(action),due)
++        if not isinstance(receipt,Receipt):
++            raise RuntimeError('native driver did not return a verified Receipt')
++        # Do not repair an incorrect ID, timestamp, tracking flag or command.
++        return replace(receipt, applied_action=self.codec.decode(receipt.applied_action))
+diff --git a/packages/openpi-client/src/openpi_client/rolling_rtc_protocol.py b/packages/openpi-client/src/openpi_client/rolling_rtc_protocol.py
+index aa66c7c..1634943 100644
+--- a/packages/openpi-client/src/openpi_client/rolling_rtc_protocol.py
++++ b/packages/openpi-client/src/openpi_client/rolling_rtc_protocol.py
+@@ -156,7 +156,10 @@ class SessionStore:
+     Generation is serialized per store. A retry returns the identical candidate.
+     A failed generation does not mutate the last cache. Distinct episodes isolated.
+     """
+-    def __init__(self, max_sessions=32):
++    def __init__(self, max_sessions=32, *, action_layout=LAYOUT, action_dim=16):
++        if type(max_sessions) is not int or max_sessions<1 or not isinstance(action_layout,str) or not action_layout or type(action_dim) is not int or action_dim<1:
++            raise ValueError('invalid session/action schema')
++        self._action_layout=action_layout; self._action_dim=action_dim
+         self._sessions = OrderedDict()
+         self._lock = RLock()
+         self._max_sessions = max_sessions
+@@ -186,13 +189,13 @@ class SessionStore:
+             response, latent = generate(prev)
+             actions = np.asarray(response['actions'])
+             latent = np.asarray(latent)
+-            if actions.ndim != 2 or actions.shape[0] != C or latent.ndim != 2 or latent.shape[0] != H or not np.isfinite(actions).all() or not np.isfinite(latent).all():
++            if actions.shape != (C,self._action_dim) or latent.ndim != 2 or latent.shape[0] != H or not np.isfinite(actions).all() or not np.isfinite(latent).all():
+                 raise ValueError("invalid generated action/cache")
+             response = {**response, 'roll/episode_id': request.episode_id,
+                         'roll/request_id':request.request_id,'roll/parent_plan_id':request.parent_plan_id,
+                         'roll/plan_id':request.parent_plan_id+1,'roll/start_step':request.target_start_step,
+                         'roll/end_step':request.target_start_step+C,'roll/nfe':K if prev is None else 1,
+-                        'roll/version':VERSION, 'action_layout':LAYOUT}
++                        'roll/version':VERSION, 'action_layout':self._action_layout}
+             self._sessions[request.episode_id] = Candidate(request,copy.deepcopy(response),latent.copy(),observation_digest)
+             self._sessions.move_to_end(request.episode_id)
+             while len(self._sessions)>self._max_sessions:
+diff --git a/packages/openpi-client/src/openpi_client/rolling_rtc_recording.py b/packages/openpi-client/src/openpi_client/rolling_rtc_recording.py
+new file mode 100644
+index 0000000..c762b09
+--- /dev/null
++++ b/packages/openpi-client/src/openpi_client/rolling_rtc_recording.py
+@@ -0,0 +1,83 @@
++"""Policy-step keyed recording. No latest-action pairing, no disk I/O in tick.
++
++Input frames are actual pre-action acquisitions. Receipt events contain the
++actual applied command. A missing pair invalidates the recording, never fills
++it with a repeated frame or predicted command.
++"""
++from copy import deepcopy
++from queue import Queue, Full
++from threading import Thread, Lock
++
++
++class AlignedRecorder:
++    def __init__(self, episode_id, start_step, sink, *, tolerance_ns, capacity=32):
++        if capacity<2 or tolerance_ns<=0: raise ValueError('invalid recorder bounds')
++        self.episode_id=episode_id; self.start_step=start_step; self.next_step=start_step
++        self.sink=sink; self.tolerance_ns=tolerance_ns; self.capacity=capacity
++        self._queue=Queue(maxsize=capacity); self._frames={}; self._receipts={}
++        self._lock=Lock(); self.error=None; self.closed=False
++        self._thread=Thread(target=self._run,daemon=True,name='rolling-aligned-recorder'); self._thread.start()
++
++    def invalidate(self,reason):
++        with self._lock:
++            if self.error is None: self.error=str(reason)
++
++    def _offer(self,kind,value):
++        with self._lock:
++            if self.closed or self.error is not None: return False
++            try: self._queue.put_nowait((kind,value)); return True
++            except Full: self.error='aligned recorder backlog overflow'; return False
++
++    def observation(self,frame):
++        # Copy on observation thread, not controller tick. The image buffer may
++        # be reused by the sensor producer immediately after this call.
++        return self._offer('frame',deepcopy(frame))
++
++    def applied(self,record): return self._offer('receipt',record)
++
++    def _run(self):
++        while True:
++            kind,value=self._queue.get()
++            if kind=='stop': return
++            if self.error is not None: continue
++            try:
++                if kind=='frame':
++                    if value['rolling_rtc_episode_id']!=self.episode_id: continue
++                    step=value['rolling_rtc_observation_step']
++                    stamp=value['rolling_rtc_capture_ns']
++                    if type(step) is not int or type(stamp) is not int: raise ValueError('invalid recording observation indices')
++                    if step<self.next_step: continue
++                    old=self._frames.get(step)
++                    if old is None or stamp>old['rolling_rtc_capture_ns']: self._frames[step]=value
++                else:
++                    if value.episode_id!=self.episode_id: raise ValueError('recording receipt epoch mismatch')
++                    step=value.policy_step
++                    if step<self.next_step or step in self._receipts: raise ValueError('duplicate applied receipt')
++                    self._receipts[step]=value
++                while self.next_step in self._frames and self.next_step in self._receipts:
++                    i=self.next_step; frame=self._frames.pop(i); rec=self._receipts[i]
++                    capture=frame['rolling_rtc_capture_ns']
++                    if capture>rec.issued_ns or abs(capture-rec.scheduled_ns)>self.tolerance_ns:
++                        # A stale capture (e.g. during cold inference hold) can
++                        # arrive before the later correct pre-action frame. Wait
++                        # for a valid matching sample; never pair the stale one.
++                        break
++                    self._receipts.pop(i)
++                    self.sink(frame,rec)
++                    self.next_step+=1
++                if len(self._frames)+len(self._receipts)>self.capacity or step-self.next_step>=self.capacity:
++                    raise ValueError(f'unpaired policy step {self.next_step}')
++            except Exception as exc: self.invalidate(exc)
++
++    def close(self,expected_end,timeout=5.):
++        with self._lock:
++            if self.closed: raise RuntimeError('recording already closed')
++            self.closed=True
++        try: self._queue.put(('stop',None),timeout=timeout)
++        except Full: self.invalidate('recorder close queue timeout')
++        self._thread.join(timeout)
++        if self._thread.is_alive(): self.invalidate('recorder worker did not stop')
++        if self.next_step!=expected_end: self.invalidate(f'expected {expected_end}, paired through {self.next_step}')
++        if expected_end<=self.start_step: self.invalidate('empty recording')
++        return {'episode_id':self.episode_id,'start_step':self.start_step,'expected_end':expected_end,
++                'paired_until':self.next_step,'pairs':self.next_step-self.start_step,'valid':self.error is None,'error':self.error}
+diff --git a/packages/openpi-client/src/openpi_client/rolling_rtc_runtime.py b/packages/openpi-client/src/openpi_client/rolling_rtc_runtime.py
+index 5b54247..cd90dbc 100644
+--- a/packages/openpi-client/src/openpi_client/rolling_rtc_runtime.py
++++ b/packages/openpi-client/src/openpi_client/rolling_rtc_runtime.py
+@@ -56,7 +56,8 @@ class Plan:
+ class Runtime:
+     def __init__(self, *, policy_hz, mode, clock=time.monotonic_ns,
+                  timing_tolerance_ms=4., install_margin_ms=5., hold_max_age_ms=1000.,
+-                 initial_lead_steps=10, action_atol=1e-6):
++                 initial_lead_steps=10, action_atol=1e-6, action_layout=LAYOUT, action_dim=16,
++                 observation_tolerance_ms=None, max_observation_age_ms=None):
+         if mode not in ('sync','async') or not np.isfinite(policy_hz) or policy_hz<=0:
+             raise ValueError('invalid mode/FPS')
+         self.hz=float(policy_hz)
+@@ -66,6 +67,14 @@ class Runtime:
+         self.hold_max_age=round(hold_max_age_ms*1e6)
+         if not (0<self.tol<self.period/2 and 0<=self.margin<self.period and self.hold_max_age>0 and 1<=initial_lead_steps<=C and 0<=action_atol<=1e-5):
+             raise ValueError('invalid timing/receipt settings')
++        if not isinstance(action_layout,str) or not action_layout or type(action_dim) is not int or action_dim<1:
++            raise ValueError('invalid action schema')
++        self.action_layout=action_layout; self.action_dim=action_dim
++        self.obs_tol=self.tol if observation_tolerance_ms is None else round(observation_tolerance_ms*1e6)
++        self.obs_age=self.period if max_observation_age_ms is None else round(max_observation_age_ms*1e6)
++        # This is an explicit phase approximation, NOT a substitute for synchronized data.
++        if not 0<self.obs_tol<self.period or not self.obs_age>=self.obs_tol:
++            raise ValueError('invalid observation timing tolerance')
+         self.mode=mode; self.clock=clock; self.atol=action_atol
+         self.initial_lead_steps=initial_lead_steps
+         self._lock=RLock(); self.latencies=deque(maxlen=64)
+@@ -78,11 +87,13 @@ class Runtime:
+             self.active=None; self.pending=None; self.inflight=None
+             self.issued_until=0; self.applied_until=0
+             self.records=deque(maxlen=4096)
+-            self.error=None
++            self.error=None; self._fault_completed=None
++            self.last_observation_rejection=None; self.last_observation_phase_ns=None
+             self.latencies.clear()
+ 
+     def invalidate(self,reason):
+         with self._lock:
++            if self.error is None: self._fault_completed=self.completed_until()
+             self.error=str(reason); self.pending=None; self.inflight=None
+ 
+     def _require(self,ok,msg):
+@@ -110,7 +121,40 @@ class Runtime:
+                     'applied_until':self.applied_until,'active_plan_id':self.active.plan_id if self.active else 0,
+                     'pending_plan_id':self.pending.plan_id if self.pending else 0,
+                     'lead_steps':self.lead_steps,'fault':self.error,
+-                    'mode':self.mode,'policy_hz':self.hz}
++                    'mode':self.mode,'policy_hz':self.hz,
++                    'completed_until':self.completed_until(),
++                    'observation_rejection':self.last_observation_rejection,
++                    'observation_phase_ns':self.last_observation_phase_ns,
++                    'action_layout':self.action_layout,'action_dim':self.action_dim}
++
++    def completed_until(self):
++        """Nominal intervals elapsed, NOT measured target attainment."""
++        with self._lock:
++            if self._fault_completed is not None: return self._fault_completed
++            if self.active is None: return 0
++            elapsed=max(0,(self.clock()-self.active.start_ns)//self.period)
++            return min(self.applied_until,self.active.start+elapsed)
++
++    def snapshot(self):
++        """Read-only detached view: visualization must never consume a policy token."""
++        with self._lock:
++            last=self.records[-1] if self.records else None
++            return {**self.status(), 'last_applied':None if last is None else last.action.copy(),
++                    'active_actions':None if self.active is None else self.active.actions.copy(),
++                    'pending_actions':None if self.pending is None else self.pending.actions.copy()}
++
++    def observation_step_at(self,capture_ns):
++        """Use the acquisition clock, not the later encoding/receive cursor."""
++        with self._lock:
++            if type(capture_ns) is not int or not self.epoch_ns<=capture_ns<=self.clock():
++                raise ValueError('capture is outside this episode clock')
++            if self.records and self.records[0].policy_step>0 and capture_ns<=self.records[0].applied_ns:
++                raise ValueError('capture older than retained receipts')
++            return self._applied_at(capture_ns)
++
++    def _reject_observation(self,reason):
++        self.last_observation_rejection=reason
++        return None
+ 
+     def dump_ledger(self, path):
+         with self._lock:
+@@ -143,8 +187,12 @@ class Runtime:
+             now=self.clock()
+             if type(capture_ns) is not int or type(observation_step) is not int:
+                 raise ValueError('driver must provide integer acquisition time and step')
+-            if not self.epoch_ns<=capture_ns<=now or observation_step!=self._applied_at(capture_ns):
+-                return None
++            if not self.epoch_ns<=capture_ns<=now:
++                return self._reject_observation('capture_clock_or_episode')
++            if self.records and self.records[0].policy_step>0 and capture_ns<=self.records[0].applied_ns:
++                return self._reject_observation('capture_older_than_ledger')
++            if observation_step!=self._applied_at(capture_ns):
++                return self._reject_observation('capture_cursor_mismatch')
+             active=self.active
+             if active is None:
+                 if observation_step!=0 or now-capture_ns>self.hold_max_age: return None
+@@ -162,18 +210,24 @@ class Runtime:
+                     lead=self.lead_steps
+                     if lead>C:
+                         self._require(False,'latency budget exceeds one committed block')
+-                    if boundary-now>lead*self.period: return None
++                    # A valid pre-action frame arrives slightly BEFORE its nominal
++                    # node. Do not discard it simply because the wall-clock launch
++                    # threshold has not yet been crossed (common camera/control race).
++                    if observation_step<k-lead: return None
+                     # Observation age is checked separately from request/installation latency.
+-                    if now-capture_ns>self.period: return None
++                    if now-capture_ns>self.obs_age: return self._reject_observation('stale_observation')
+                     if not active.start<=observation_step<=k: return None
+                     # Strict discrete-time first version: capture must be near
+                     # the pre-action grid node, not an arbitrary old image.
+                     expected=active.start_ns+(observation_step-active.start)*self.period
+-                    if abs(capture_ns-expected)>self.tol: return None
++                    phase=capture_ns-expected
++                    if abs(phase)>self.obs_tol: return self._reject_observation('observation_phase_outside_contract')
++                    self.last_observation_phase_ns=phase
+                     deadline=boundary-self.margin
+             req=Request(self.episode_id,f'{self.episode_id}:{k}',parent,k,observation_step,
+                         self.applied_until,self.issued_until,valid,self.hz)
+             req.validate()
++            self.last_observation_rejection=None
+             self.inflight=(req,capture_ns,now,deadline)
+             return req
+ 
+@@ -185,16 +239,19 @@ class Runtime:
+             _,capture_ns,sent,deadline=self.inflight
+             now=self.clock()
+             self.inflight=None
+-            if payload is None:
+-                self._require(False,'inference timed out')
++            self._require(isinstance(payload,dict),'inference timed out or malformed response')
+             expected={'roll/version':VERSION,'roll/episode_id':req.episode_id,
+                       'roll/request_id':req.request_id,'roll/parent_plan_id':req.parent_plan_id,
+                       'roll/plan_id':req.parent_plan_id+1,'roll/start_step':req.target_start_step,
+                       'roll/end_step':req.target_start_step+C,'roll/nfe':4 if req.parent_plan_id==0 else 1}
+             self._require(all(payload.get(key)==value for key,value in expected.items()),'response identity/boundary mismatch')
+-            self._require(payload.get('action_layout')==LAYOUT,'robot action layout mismatch')
+-            a=np.asarray(payload['actions'],dtype=np.float32)
+-            self._require(a.shape==(C,16) and np.isfinite(a).all(),'invalid command block')
++            self._require(payload.get('action_layout')==self.action_layout,'robot action layout mismatch')
++            self._require('actions' in payload,'missing command block')
++            try:
++                a=np.asarray(payload['actions'],dtype=np.float32)
++            except (TypeError,ValueError,OverflowError) as exc:
++                self.invalidate('invalid command block'); raise RuntimeError(self.error) from exc
++            self._require(a.shape==(C,self.action_dim) and np.isfinite(a).all(),'invalid command block')
+             if deadline is not None:
+                 self._require(now<=deadline,'late response; refuse to crop or install')
+                 self.latencies.append(now-sent)
+@@ -246,10 +303,11 @@ class Runtime:
+                 raise
+             self._require(isinstance(receipt,Receipt),'missing hardware receipt (enqueue is not ACK)')
+             self._require((receipt.episode_id,receipt.plan_id,receipt.policy_step)==(self.episode_id,p.plan_id,i),'receipt identity mismatch')
+-            self._require(issued<=receipt.applied_ns<=self.clock() and 0<=receipt.applied_ns-due<=self.tol,'application timing violation')
++            self._require(type(receipt.applied_ns) is int and issued<=receipt.applied_ns<=self.clock() and 0<=receipt.applied_ns-due<=self.tol,'application timing violation')
+             got=np.asarray(receipt.applied_action)
+             self._require(receipt.tracking_ok is True and got.shape==action.shape and np.isfinite(got).all() and np.allclose(got,action,atol=self.atol,rtol=0),'applied action changed or tracking fault')
+             self.applied_until=i+1
+-            record=Record(self.episode_id,p.plan_id,i,due,issued,receipt.applied_ns,got.copy())
++            immutable=got.copy(); immutable.setflags(write=False)
++            record=Record(self.episode_id,p.plan_id,i,due,issued,receipt.applied_ns,immutable)
+             self.records.append(record)
+             return record
+diff --git a/packages/openpi-client/src/openpi_client/websocket_client_policy.py b/packages/openpi-client/src/openpi_client/websocket_client_policy.py
+index 044360a..5c1149a 100644
+--- a/packages/openpi-client/src/openpi_client/websocket_client_policy.py
++++ b/packages/openpi-client/src/openpi_client/websocket_client_policy.py
+@@ -59,4 +59,18 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
+ 
+     @override
+     def reset(self) -> None:
+-        pass
++        # Legacy live sessions are unchanged. A timed-out rolling transport is
++        # closed; an explicit safe episode reset can reconnect, not replay.
++        if self._ws.state.name != "CLOSED":
++            return
++        headers = {"Authorization": f"Api-Key {self._api_key}"} if self._api_key else None
++        conn = websockets.sync.client.connect(self._uri, compression=None, max_size=None,
++                                              additional_headers=headers, open_timeout=5)
++        try:
++            metadata = msgpack_numpy.unpackb(conn.recv(timeout=5))
++            if metadata.get("rolling_rtc") != self._server_metadata.get("rolling_rtc"):
++                raise RuntimeError("server rolling contract changed on reconnect")
++        except BaseException:
++            conn.close()
++            raise
++        self._ws, self._server_metadata = conn, metadata
+diff --git a/src/openpi/policies/policy_config.py b/src/openpi/policies/policy_config.py
+index b471fdd..8c6229a 100644
+--- a/src/openpi/policies/policy_config.py
++++ b/src/openpi/policies/policy_config.py
+@@ -85,7 +85,7 @@ def create_trained_policy(
+         )
+     metadata = dict(train_config.policy_metadata or {})
+     if rolling_config is not None:
+-        metadata["rolling_rtc"] = {"version": 5, "horizon": 50, "chunk_size": 10, "policy_hz": data_config.rolling_policy_hz, "action_layout": "teleavatar_v2_interleaved_effort"}
++        metadata["rolling_rtc"] = {"version": 5, "horizon": 50, "chunk_size": 10, "policy_hz": data_config.rolling_policy_hz, "action_layout": "teleavatar_v2_interleaved_effort", "action_dim": 16}
+     if norm_stats is None:
+         # We are loading the norm stats from the checkpoint instead of the config assets dir to make sure
+         # that the policy is using the same normalization stats as the original training process.

@@ -1,0 +1,39 @@
+RTC RollFlow V6.1 / 2026-11-25
+RELEASE STATUS: INTEGRATION CANDIDATE. NOT HARDWARE-QUALIFIED.
+
+Actual executed tests:
+  V6 baseline: 71 passed (see evidence/v6_baseline.log).
+  V6.1 intermediate: 71 passed in 20.82s.
+  Final bash run_cpu_tests.sh: 102 passed in 29.21s.
+  31 new cases: codec 3/7/16/32D, native receipt preservation, generic 3D policy,
+  acquisition timestamp vs later cursor, early valid frame, off-grid reject,
+  malformed/nonfinite replies, strict recorder pairing/faults, recorder hook,
+  WebSocket timeout/reconnect, real-clock feedback loop across WS/ZMQ x sync/async,
+  RAIL Bridge exact-pair writer and read-only chart interface,
+  actual Teleavatar transform definitions (48/62D x z-score/quantile, all 11 d values).
+  Real-clock simulated feedback: each of four cases 40 consecutive policy steps
+  with actual local transport, actual clock, independent control thread, and simulated
+  actuator tracking feedback to the policy; NOT physical hardware or full RAIL.
+  Existing tests include 330 time-window cases, 66 history/RTC masks, 100 cross-backend
+  rolling updates, CPU synthetic forward/backward, deterministic 2,000-step runtime
+  regression and dual local transports. These are independent tests, not a model score.
+
+Development failures preserved: first new recording test used invalid tolerance (10 ms
+at 50 Hz); next synthetic fake-clock burst intentionally hit bounded queue overflow.
+Corrected the test configuration and pace (production queue guard unchanged); final
+suite passed. Recorder fault tests separately verify no invented pairs.
+
+Patch: re-applied V6 + V6.1 incremental to original uploaded ZIP; 177 source files
+byte-for-byte matched. Generated direct combined patch and verified git apply --check
+and apply. Actual base: uploaded RTC-capable fork ZIP; no remote commit verification.
+
+BLOCKED / NOT RUN:
+  Complete Open-RAIL checkout: GitHub DNS resolution failed in container.
+  Native OpenPI client suite: collection blocked by missing dm-tree (tree).
+  Native OpenPI model suite: collection blocked by missing pynvml.
+  Dependency installation unavailable; target Flax/Transformers/GPU absent.
+  Actual official pi05_base checkpoint conversion/load and full host forward/backward,
+  actual LeRobot dataset training, physical hardware driver and tracking, full native RAIL
+  server/client simulation, native video/Parquet persistence/reload and UI not executed.
+  validate_upstream.py is a target-environment runner, not a completed test result.
+  Do not claim training convergence, real oscillation resolution or release qualification.

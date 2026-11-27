@@ -1,0 +1,1 @@
+V6.1: Model/sampler/training unchanged from V6. Shared runtime, codec, recording, client/adapter, guarded installer, 31 new independent tests and acceptance documentation. Full patch and incremental V6 upgrade patch replayed against uploaded RTC-capable base. Not upstream/hardware-qualified.
