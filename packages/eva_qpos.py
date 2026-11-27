@@ -9,6 +9,14 @@ import numpy as np
 
 GripperConvention = Literal["raw_encoder_0_120", "opening_0_1", "closed_0_1"]
 
+ASSEMBLY_QPOS_NAMES = (
+    *(f"left_arm_joint{i}" for i in range(1, 8)),
+    "left_gripper",
+    *(f"right_arm_joint{i}" for i in range(1, 8)),
+    "right_gripper",
+    "head_yaw", "head_pitch", "waist_pitch", "lift",
+)
+
 
 @dataclass(frozen=True)
 class QposAssembly:
@@ -58,7 +66,7 @@ def assemble_g1_qpos(
     action_gripper_convention: GripperConvention | None = None,
     allow_state_action_fallback: bool = False,
 ) -> QposAssembly:
-    """Assemble [left arm, grip, right arm, grip, head, body] named fields.
+    """Assemble named fields in ``ASSEMBLY_QPOS_NAMES`` source order.
 
     The function deliberately never inspects a packed legacy vector: packing
     order is a contract concern, so each component must be named first.

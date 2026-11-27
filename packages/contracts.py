@@ -29,15 +29,22 @@ class QposContract:
 
 
 def load_qpos_contract(path: Path) -> QposContract:
-    """Return the validated EVA qpos contract declared in a JSON file."""
+    """Return the validated G1 qpos contract declared in a JSON file."""
     raw: dict[str, Any] = json.loads(path.read_text(encoding="utf8"))
     required = raw.get("required_features", {})
-    qpos_key = "observations.state.qpos"
-    action_key = "action.qpos"
-    qpos = required.get(qpos_key)
-    action = required.get(action_key)
+    key_pairs = (
+        ("observations.state.qpos", "action.qpos"),
+        ("observation.state", "action"),
+    )
+    qpos_key = action_key = ""
+    qpos = action = None
+    for state_candidate, action_candidate in key_pairs:
+        if state_candidate in required and action_candidate in required:
+            qpos_key, action_key = state_candidate, action_candidate
+            qpos, action = required[state_candidate], required[action_candidate]
+            break
     if not isinstance(qpos, dict) or not isinstance(action, dict):
-        raise ContractError(f"{path}: missing {qpos_key!r} or {action_key!r}")
+        raise ContractError(f"{path}: missing a supported state/action feature pair")
     names = tuple(qpos.get("names", ()))
     shape = qpos.get("shape")
     if not names or shape != [len(names)] or action.get("shape") != [len(names)]:
