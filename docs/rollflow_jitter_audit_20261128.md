@@ -3,6 +3,34 @@
 > 2026-11-28。基于本地备份 `D:\go work\open-rail\`（pro6000_source 训练+服务端、agi_tree 客户端）
 > 与论文 arXiv 2512.05964（PI Training-Time RTC）逐点对照。两条并行审计线（训练侧/推理侧）汇总裁决。
 
+## ⚠️ v17 论文对照修正（2026-11-28 补，以本节为准）
+
+拿到真正的 RollFlow 论文 `rollflow_v17.pdf`（"RollFlow Policy: Rolling-Refined Flow Matching
+for High-Frequency Robotic Control"，RA-L 投稿）后，以下定性被推翻/收窄：
+
+1. **滚动缓存不是偏差，是论文核心方法**（Algorithm 2 staircase rolling refinement：每周期一次
+   前向、t_j=1-min(j/NFE,1) 阶梯、缓存携带模型自身部分去噪态、尾部注新噪声）。warm 单步=
+   正确实现；本文原稿中"推理方式偏离论文预定"的 S2 定性**撤回**。
+2. **"训练没见过缓存态"是论文明说的设计**：原文 "Training uses interpolated states, not
+   persistent caches"，并靠 **LSD 自蒸馏**补偿（stop-grad teacher 在网络自己预测的端点上评估，
+   "incorporating model-generated states into consistency learning"）。T1 从"实现偏差"改为
+   "论文设计如此，但依赖 LSD 补偿"。
+3. **决定性发现：我们训的/跑的是论文的 FM-only 基线（RollFlow(Instant)/FM+Rolling），
+   不是论文主打的 RollFlow(Mean)**——全仓 grep `lsd|self.?distill|vtan|central.?diff|hungarian|
+   linear_sum_assignment` 在 openpi/src **为空**；推理 `update()` 的 `step()` 是单时刻瞬时速度
+   查询 + Euler（rolling_rtc.py:86-91），无区间平均速度 uθ(x,s,t)。论文 Algorithm 1 的两大
+   headline（LSD + OT 匹配）均未实现。这才是"训练方式的问题"的精确表述。
+4. 论文自己的数据：NFE=4 时 Instant 98.7% ≈ Mean 98.3%（基线站得住）；NFE=2 时 93.7% vs
+   97.7%（Mean 明显赢）。我们跑 NFE=4 属 Instant 可用区，但真机命令 jerk p95 3.8×GT 表明
+   few-step 质量仍不足——**实现 LSD 重训是最高杠杆**。
+5. 其他对齐差异：我们额外叠了 [33]=2512.05964 的 RTC 前缀层（policy.py 重写 cache[C:2C] +
+   clip + 16:20 钉死观测状态）——论文 Algorithm 2 没有这层；参数也不同：论文 G1 部署
+   H=64 / Chunk Size=32 / NFE=2 / 10Hz（"执行32"即论文的 Chunk Size），我们 H=50 / C=10 /
+   NFE=4 / 30Hz。
+
+以下为 v17 之前的原始审计（对照 2512.05964），机械核对（file:line 逐位对齐部分）仍有效，
+定性以本节修正为准。
+
 ## 裁决（回答"是训练方式的问题还是 server 偏差"）
 
 **严格的"server 实现写错"类偏差：没有。** 前缀 τ 约定（论文 τ=1 ≡ 代码 τ=0）、invalid 槽写 0+遮蔽、
