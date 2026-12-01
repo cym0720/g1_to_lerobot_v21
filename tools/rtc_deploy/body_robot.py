@@ -253,10 +253,13 @@ class RobotBody(RobotBase):
                 stable = self._rtc_offset is None or abs(offset-self._rtc_offset) < 2_000_000
                 self._rtc_offset = offset
                 age = wall-int(ref_timestamp)
-                if stable and 0 <= age < 120_000_000 and all(t is not None for t in stamps):
+                # Align the freshness gate with the protocol delay budget (<=C policy steps
+                # = 333 ms); 120 ms rejected most frames at 17 fps / 20 ms image cost.
+                if stable and 0 <= age < 300_000_000 and all(t is not None for t in stamps):
                     skew = max(abs(int(t)-int(ref_timestamp)) for t in stamps)
                     state = result['obs.state']
-                    if len(stamps) == 6 and skew <= self._rtc.period and state.shape == (20,) and np.isfinite(state).all():
+                    # Two policy steps of stamp skew tolerated (cameras are not hardware-synced).
+                    if len(stamps) == 6 and skew <= 2 * self._rtc.period and state.shape == (20,) and np.isfinite(state).all():
                         self._rtc_state_time = mono-age
                         snap = self._rtc.snapshot(self._rtc_state_time)
                         if snap is not None:
